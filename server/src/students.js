@@ -39,11 +39,13 @@ const updateSchema = saved => z.object({
 });
 
 const sameText = value => value.toLowerCase();
+// A case-insensitive "equals" treats _, % and \ as pattern characters; "in" compares literal text.
+const ignoringCase = values => ({ in: values, mode: 'insensitive' });
 
 async function assertRfidAvailable(tx, value, ownId) {
   if (!value) return;
   const owner = await tx.student.findFirst({
-    where: { rfid: { equals: value, mode: 'insensitive' }, ...(ownId ? { id: { not: ownId } } : {}) },
+    where: { rfid: ignoringCase([value]), ...(ownId ? { id: { not: ownId } } : {}) },
     select: { id: true }
   });
   if (owner) throw new HttpError(409, 'RFID_IN_USE', `This RFID is already assigned to student ${owner.id}.`);
@@ -67,8 +69,8 @@ async function checkImport(tx, rows) {
   const ids = parsed.map(item => item.id);
   const rfids = parsed.map(item => item.rfid).filter(Boolean);
   const [savedIds, savedRfids, sections] = await Promise.all([
-    tx.student.findMany({ where: { id: { in: ids, mode: 'insensitive' } }, select: { id: true } }),
-    rfids.length ? tx.student.findMany({ where: { rfid: { in: rfids, mode: 'insensitive' } }, select: { rfid: true } }) : [],
+    tx.student.findMany({ where: { id: ignoringCase(ids) }, select: { id: true } }),
+    rfids.length ? tx.student.findMany({ where: { rfid: ignoringCase(rfids) }, select: { rfid: true } }) : [],
     parsed.some(item => item.className || item.section)
       ? tx.classSection.findMany({ select: { id: true, name: true, academicClass: { select: { name: true } } } })
       : []
@@ -109,7 +111,7 @@ export function createStudentRouter(prisma, { auditData }) {
   router.post('/', asyncHandler(async (req, res) => {
     const { sectionIds: selected, ...data } = createSchema.parse(req.body);
     await prisma.$transaction(async tx => {
-      const existing = await tx.student.findFirst({ where: { id: { equals: data.id, mode: 'insensitive' } }, select: { id: true } });
+      const existing = await tx.student.findFirst({ where: { id: ignoringCase([data.id]) }, select: { id: true } });
       if (existing) throw new HttpError(409, 'STUDENT_ID_IN_USE', `Student ID ${existing.id} already exists.`);
       await assertRfidAvailable(tx, data.rfid);
       await assertSectionsExist(tx, selected);

@@ -16,6 +16,11 @@ function fixture(role = 'ADMIN') {
   const user = { id: 'u1', email: 'u1@example.test', fullName: 'Test User', role, status: 'APPROVED' };
   const token = 'session-token';
   const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  // Like PostgreSQL: a case-insensitive "equals" is a pattern (ILIKE), while "in" compares literal text.
+  const pattern = value => new RegExp(`^${value.replace(/\\([\s\S])|([%_])|([^\w\s])/g, (all, escaped, wildcard, other) => wildcard
+    ? { '%': '[\\s\\S]*', _: '[\\s\\S]' }[wildcard]
+    : (escaped ?? other).replace(/\W/g, '\\$&'))}$`, 'i');
+  const matches = (filter, value) => value != null && (filter.in ? filter.in.some(item => same(item, value)) : pattern(filter.equals).test(value));
   const db = {
     students: [{ id: 'S-1', name: 'Saved One', program: 'BSIT', yearLevel: 'Irregular', status: 'Active', rfid: 'CARD1' }],
     sections: [{ id: 'sec-a', name: '1A', academicClass: { name: 'IT 101' } }, { id: 'sec-b', name: '2A', academicClass: { name: 'MATH 201' } }],
@@ -27,11 +32,9 @@ function fixture(role = 'ADMIN') {
     student: {
       findUnique: async ({ where }) => db.students.find(item => item.id === where.id) || null,
       findFirst: async ({ where }) => db.students.find(item => where.rfid
-        ? item.rfid && same(item.rfid, where.rfid.equals) && item.id !== where.id?.not
-        : same(item.id, where.id.equals)) || null,
-      findMany: async ({ where }) => db.students.filter(item => where.id
-        ? where.id.in.some(value => same(value, item.id))
-        : item.rfid && where.rfid.in.some(value => same(value, item.rfid))),
+        ? matches(where.rfid, item.rfid) && item.id !== where.id?.not
+        : matches(where.id, item.id)) || null,
+      findMany: async ({ where }) => db.students.filter(item => where.id ? matches(where.id, item.id) : matches(where.rfid, item.rfid)),
       create: async ({ data }) => { db.students.push(data); },
       createMany: async ({ data }) => { db.students.push(...data); },
       update: async ({ where, data }) => Object.assign(db.students.find(item => item.id === where.id), data)
@@ -81,6 +84,24 @@ test('editing a student replaces classes and keeps an unchanged older year level
   assert.equal((await edit({ yearLevel: 'Other' })).status, 400);
   assert.equal((await edit({ sectionIds: undefined })).status, 400);
   assert.equal((await send('patch', '/none', student())).status, 404);
+});
+
+test('_, % and \\ in student IDs and RFIDs are literal, and letter case is still ignored', async () => {
+  const { db, send } = fixture();
+  const add = changes => send('post', '', student(changes));
+  assert.equal((await add({ id: 'AXB', rfid: 'CXD' })).status, 201);
+  assert.equal((await add({ id: 'A_B', rfid: 'C_D' })).status, 201);
+  assert.equal((await add({ id: 'P-1', rfid: 'C%' })).status, 201);
+  assert.equal((await add({ id: 'P-2', rfid: '%' })).status, 201);
+  assert.equal((await add({ id: 'P-3', rfid: 'c\\d' })).status, 201);
+  for (const [changes, code] of [
+    [{ id: 'a_b' }, 'STUDENT_ID_IN_USE'], [{ id: 'P-4', rfid: 'c_d' }, 'RFID_IN_USE'],
+    [{ id: 'P-4', rfid: 'c%' }, 'RFID_IN_USE'], [{ id: 'P-4', rfid: 'C\\D' }, 'RFID_IN_USE']
+  ]) assert.equal((await add(changes)).body.error.code, code, JSON.stringify(changes));
+  const edit = rfid => send('patch', '/P-2', { ...student(), rfid });
+  for (const rfid of ['C__', 'c\\_d', 'CX%']) assert.equal((await edit(rfid)).status, 200, rfid);
+  for (const rfid of ['c_D', 'C\\D']) assert.equal((await edit(rfid)).status, 409, rfid);
+  assert.equal(db.students.length, 6);
 });
 
 test('an import saves every row, or none with each problem listed', async () => {

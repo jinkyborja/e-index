@@ -55,7 +55,16 @@ test('duplicate codes and names are refused in any letter case, with a clear mes
   const name = await add({ code: 'NEW', name: 'COLLEGE of  arts and SCIENCES' });
   assert.deepEqual([name.status, name.body.error.message], [409, 'A college named College of Arts and Sciences already exists.']);
   assert.deepEqual([db.colleges.length, db.audit.length], [1, 0]);
-  assert.equal((await add({ code: 'C_S', name: 'College 100%' })).status, 201);
+});
+
+test('_, % and \\ in college codes and names are literal, and letter case is still ignored', async () => {
+  const { add } = fixture();
+  for (const [code, name] of [['C_S', 'College of Arts and Science_'], ['C%', 'College%'], ['%', '%'], ['C\\S', 'College\\Arts']]) {
+    assert.equal((await add({ code, name })).status, 201, code);
+  }
+  for (const [code, name] of [['c_s', 'New'], ['c%', 'New'], ['c\\s', 'New'], ['NEW', 'COLLEGE%'], ['NEW', 'college\\arts']]) {
+    assert.equal((await add({ code, name })).status, 409, `${code} ${name}`);
+  }
 });
 
 test('college code and name are required and limited in length', async () => {
