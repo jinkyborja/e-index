@@ -38,6 +38,7 @@ function createFixture(seedUsers = [], {
       if (value && typeof value === 'object' && Array.isArray(value.in)) {
         return value.in.includes(record[key]);
       }
+      if (value && typeof value === 'object' && 'not' in value) return record[key] !== value.not;
       return record[key] === value;
     });
   }
@@ -50,7 +51,8 @@ function createFixture(seedUsers = [], {
     if (!user) return null;
     return {
       ...user,
-      college: state.colleges.find(college => college.id === user.collegeId) || null
+      college: state.colleges.find(college => college.id === user.collegeId) || null,
+      registration: state.registrations.find(item => item.userId === user.id) || null
     };
   }
 
@@ -81,6 +83,11 @@ function createFixture(seedUsers = [], {
           if (!user) throw Object.assign(new Error('Record not found'), { code: 'P2025' });
           Object.assign(user, data);
           return hydrateUser(user);
+        },
+        updateMany: async ({ where, data }) => {
+          const records = state.users.filter(user => matches(user, where));
+          records.forEach(user => Object.assign(user, data));
+          return { count: records.length };
         }
       },
       college: {
@@ -146,6 +153,10 @@ function createFixture(seedUsers = [], {
           const entry = { id: `audit-${state.auditLogs.length + 1}`, createdAt: new Date(), ...data };
           state.auditLogs.push(entry);
           return entry;
+        },
+        createMany: async ({ data }) => {
+          data.forEach(item => state.auditLogs.push({ id: `audit-${state.auditLogs.length + 1}`, createdAt: new Date(), ...item }));
+          return { count: data.length };
         }
       }
     };
@@ -666,4 +677,87 @@ test('a saved approval reports when the applicant email could not be submitted',
   assert.equal(fixture.state.users.find(user => user.email === payload.email).status, 'APPROVED');
   assert.equal(fixture.state.notifications.length, 2);
   assert.equal(fixture.state.auditLogs.filter(item => item.type === 'APPROVED').length, 1);
+});
+
+async function adminWithPendingTeachers(count, activeTeachers = 0) {
+  const admin = approvedAccount({
+    id: 'admin-1', email: 'admin@example.test', fullName: 'Test Admin', role: 'ADMIN',
+    department: 'Administration', staffId: null, passwordHash: adminPasswordHash
+  });
+  const active = Array.from({ length: activeTeachers }, (_, index) => approvedAccount({
+    id: `00000000-0000-4000-9000-${String(index).padStart(12, '0')}`, email: `active${index}@example.test`,
+    fullName: `Active ${index}`, role: 'TEACHER', department: TEST_COLLEGES[0].name,
+    collegeId: TEST_COLLEGES[0].id, staffId: String(700000 + index), passwordHash: teacherPasswordHash
+  }));
+  const fixture = createFixture([admin, ...active]);
+  for (let index = 0; index < count; index += 1) {
+    const id = `pending-${index}`;
+    fixture.state.users.push({
+      ...approvedAccount({
+        id, email: `pending${index}@example.test`, fullName: `Pending ${index}`, role: 'TEACHER',
+        department: TEST_COLLEGES[0].name, collegeId: TEST_COLLEGES[0].id, staffId: null, passwordHash: teacherPasswordHash
+      }),
+      status: 'PENDING'
+    });
+    fixture.state.registrations.push({ id: `registration-${index}`, userId: id, status: 'PENDING', submittedAt: new Date(), decidedAt: null });
+  }
+  const emails = [];
+  const app = appFor(fixture, { sendTeacherRegistrationDecisionEmail: async (to, decision) => emails.push({ to, ...decision }) });
+  const agent = request.agent(app);
+  const login = await agent.post('/api/auth/login').send({ email: admin.email, password: 'AdminPass123!' });
+  assert.equal(login.status, 200);
+  return { fixture, agent, emails };
+}
+
+function assertApproved({ fixture, emails }, id) {
+  const user = fixture.state.users.find(item => item.id === id);
+  const registration = fixture.state.registrations.find(item => item.userId === id);
+  assert.equal(user.status, 'APPROVED');
+  assert.match(user.staffId, /^\d{6}$/);
+  assert.equal(registration.status, 'APPROVED');
+  assert.ok(registration.decidedAt instanceof Date);
+  assert.equal(fixture.state.notifications.filter(item => item.userId === id && /ready to use/i.test(item.detail)).length, 1);
+  assert.equal(fixture.state.auditLogs.filter(item => item.type === 'APPROVED' && item.target === user.email).length, 1);
+  assert.deepEqual(emails.filter(item => item.to === user.email).map(item => [item.status, item.staffId]), [['APPROVED', user.staffId]]);
+}
+
+test('activating or editing a pending teacher to Approved does the same as approving the registration', async () => {
+  const context = await adminWithPendingTeachers(2);
+  const activated = await context.agent.patch('/api/data/teachers/pending-0/status').send({ status: 'APPROVED' });
+  assert.equal(activated.status, 200);
+  assert.deepEqual(activated.body, { emailNotification: 'submitted' });
+  assertApproved(context, 'pending-0');
+
+  const edited = await context.agent.patch('/api/data/teachers/pending-1').send({
+    fullName: 'Pending 1', email: 'pending1@example.test', staffId: '812345', status: 'APPROVED'
+  });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.emailNotification, 'submitted');
+  assertApproved(context, 'pending-1');
+  assert.equal(context.fixture.state.users.find(user => user.id === 'pending-1').staffId, '812345');
+});
+
+test('bulk activation handles many teachers, approves pending ones, and keeps audit targets short', async () => {
+  const context = await adminWithPendingTeachers(3, 12);
+  const identifiers = context.fixture.state.users.filter(user => user.role === 'TEACHER').map(user => user.id);
+  const response = await context.agent.patch('/api/data/teacher-bulk-status').send({ identifiers, status: 'APPROVED' });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { updated: 15, approved: 3, emailsFailed: 0 });
+  ['pending-0', 'pending-1', 'pending-2'].forEach(id => assertApproved(context, id));
+  assert.equal(context.emails.length, 3);
+  assert.ok(context.fixture.state.auditLogs.every(item => item.target.length <= 191 && item.detail.length <= 191));
+});
+
+test('teachers who are no longer pending cannot be set back to Pending', async () => {
+  const { fixture, agent } = await adminWithPendingTeachers(0, 1);
+  const teacher = fixture.state.users.find(user => user.role === 'TEACHER');
+  const edit = { fullName: teacher.fullName, email: teacher.email, staffId: teacher.staffId, status: 'PENDING' };
+  for (const status of ['APPROVED', 'INACTIVE']) {
+    teacher.status = status;
+    const direct = await agent.patch(`/api/data/teachers/${teacher.id}/status`).send({ status: 'PENDING' });
+    const edited = await agent.patch(`/api/data/teachers/${teacher.id}`).send(edit);
+    assert.deepEqual([direct.status, edited.status], [409, 409]);
+    assert.equal(edited.body.error.code, 'INVALID_STATUS_CHANGE');
+    assert.equal(teacher.status, status);
+  }
 });

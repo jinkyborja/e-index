@@ -1,6 +1,7 @@
 <script>
   import Quick from './Quick.svelte';
   import Stat from './Stat.svelte';
+  import { isEnrolled } from '../utils/enrollments.js';
   import {
     ArrowRight, BookOpen, Calculator, CalendarDays, Check, CheckCircle2, ClipboardCheck,
     Clock3, FlaskConical, Laptop, Network, FileText, GraduationCap, Sparkles, Users,
@@ -87,7 +88,7 @@
     ...classItem,
     ...getCourseVisual(classItem),
     courseTitle: classItem.course || classItem.name,
-    enrolledCount: students.filter(student => student.className === classItem.name && student.status === 'Active').length,
+    enrolledCount: students.filter(student => isEnrolled(student, classItem.name) && student.status === 'Active').length,
     sectionNames: Array.isArray(classItem.sectionNames) ? classItem.sectionNames : []
   }));
   $: weeklySchedule = buildWeeklySchedule(classes, weekDays);

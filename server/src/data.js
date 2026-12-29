@@ -20,7 +20,7 @@ import {
 const roleName = role => role === 'ADMIN' ? 'admin' : 'teacher';
 const displayStatus = status => status.toLowerCase().replace(/^\w/, letter => letter.toUpperCase());
 const formatDate = value => value ? new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—';
-const formatTime = value => value ? new Date(value).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : '—';
+const formatTime = value => value ? new Date(value).toLocaleTimeString('en-US', { timeZone: 'Asia/Manila', hour: '2-digit', minute: '2-digit' }) : '—';
 const attendanceStatus = status => displayStatus(status);
 const attendanceStatusValue = z.enum(['PRESENT', 'LATE', 'ABSENT', 'EXCUSED']);
 
@@ -80,6 +80,49 @@ async function syncPendingRegistration(tx, userId, status) {
   });
 }
 
+function awaitingApproval(teacher) {
+  return teacher.status === 'PENDING' || teacher.registration?.status === 'PENDING';
+}
+
+function rejectReturnToPending(teacher, status) {
+  if (status === 'PENDING' && teacher.status !== 'PENDING') {
+    throw new HttpError(409, 'INVALID_STATUS_CHANGE', 'This teacher can no longer be set back to Pending. Use Inactive to block access.');
+  }
+}
+
+// Approves teachers that are still awaiting review, exactly as Pending Approvals does.
+async function approveTeachers(tx, actor, teachers) {
+  const approved = [];
+  for (const teacher of teachers) {
+    const staffId = teacher.staffId || await createStaffId(tx);
+    const claimed = await tx.user.updateMany({
+      where: { id: teacher.id, status: teacher.status },
+      data: { status: 'APPROVED', staffId }
+    });
+    if (claimed.count !== 1) throw new HttpError(409, 'ALREADY_DECIDED', 'This registration has already been reviewed.');
+    approved.push({ ...teacher, staffId });
+  }
+  await tx.teacherRegistration.updateMany({
+    where: { userId: { in: approved.map(teacher => teacher.id) }, status: { not: 'APPROVED' } },
+    data: { status: 'APPROVED', decidedAt: new Date() }
+  });
+  await tx.notification.createMany({ data: approved.map(teacher => decisionNotification(teacher.id, 'APPROVED')) });
+  await tx.auditLog.createMany({ data: approved.map(teacher => decisionAudit(actor, teacher, 'APPROVED')) });
+  return approved;
+}
+
+function decisionNotification(userId, status) {
+  return {
+    userId,
+    title: `Teacher registration ${status.toLowerCase()}`,
+    detail: status === 'APPROVED' ? 'Your teacher account is ready to use.' : 'Your teacher access request was not approved.'
+  };
+}
+
+function decisionAudit(actor, teacher, status) {
+  return auditData(actor, status, `${displayStatus(status)} teacher registration for ${teacher.fullName}`, teacher.email);
+}
+
 function serializeTeacher(user) {
   return {
     id: user.staffId || user.id,
@@ -102,17 +145,34 @@ export function createDataRouter(prisma, {
   const router = Router();
   router.use(requireAuth);
 
+  async function emailDecision(req, teacher, status) {
+    try {
+      await sendTeacherRegistrationDecisionEmail(teacher.email, {
+        status,
+        fullName: teacher.fullName,
+        department: teacher.department,
+        staffId: teacher.staffId || '',
+        loginUrl: loginUrlFor(req)
+      });
+      return 'submitted';
+    } catch (error) {
+      if (error instanceof EmailDeliveryError) {
+        console.error('Brevo registration decision email failed:', error.code, error.status || '');
+      } else {
+        console.error('Brevo registration decision email failed.');
+      }
+      return 'failed';
+    }
+  }
+
   router.get('/', asyncHandler(async (req, res) => {
     const admin = req.user.role === 'ADMIN';
     const teacherFilter = admin ? { role: 'TEACHER' } : { id: req.user.id, role: 'TEACHER' };
     const classFilter = admin ? {} : { teachers: { some: { teacherId: req.user.id } } };
-    const studentFilter = admin ? {} : {
-      enrollments: {
-        some: {
-          section: { academicClass: { teachers: { some: { teacherId: req.user.id } } } }
-        }
-      }
+    const enrollmentFilter = admin ? {} : {
+      section: { academicClass: { teachers: { some: { teacherId: req.user.id } } } }
     };
+    const studentFilter = admin ? {} : { enrollments: { some: enrollmentFilter } };
     const attendanceFilter = admin ? {} : { teacherId: req.user.id };
     const gradeFilter = admin ? {} : {
       section: { academicClass: { teachers: { some: { teacherId: req.user.id } } } }
@@ -140,8 +200,9 @@ export function createDataRouter(prisma, {
         where: studentFilter,
         include: {
           enrollments: {
+            where: enrollmentFilter,
             include: { section: { include: { academicClass: true } } },
-            take: 1
+            orderBy: [{ section: { academicClass: { name: 'asc' } } }, { section: { name: 'asc' } }]
           }
         },
         orderBy: { name: 'asc' },
@@ -200,7 +261,11 @@ export function createDataRouter(prisma, {
         sectionNames: item.sections.map(section => section.name)
       })),
       students: students.map(item => {
-        const section = item.enrollments[0]?.section;
+        const enrollments = item.enrollments.map(({ section }) => ({
+          sectionId: section.id,
+          section: section.name,
+          className: section.academicClass.name
+        }));
         return {
           id: item.id,
           name: item.name,
@@ -208,9 +273,10 @@ export function createDataRouter(prisma, {
           year: item.yearLevel,
           status: item.status,
           rfid: item.rfid || '',
-          sectionId: section?.id || '',
-          section: section?.name || '',
-          className: section?.academicClass.name || ''
+          sectionId: enrollments[0]?.sectionId || '',
+          section: [...new Set(enrollments.map(enrollment => enrollment.section))].join(', '),
+          className: [...new Set(enrollments.map(enrollment => enrollment.className))].join(', '),
+          enrollments
         };
       }),
       attendance: attendance.map(item => ({
@@ -472,9 +538,12 @@ export function createDataRouter(prisma, {
       status: z.enum(['APPROVED', 'PENDING', 'REJECTED', 'INACTIVE'])
     }).parse(req.body);
     const teacher = await prisma.user.findFirst({
-      where: { role: 'TEACHER', OR: [{ id: req.params.identifier }, { staffId: req.params.identifier }] }
+      where: { role: 'TEACHER', OR: [{ id: req.params.identifier }, { staffId: req.params.identifier }] },
+      include: { registration: true }
     });
     if (!teacher) throw new HttpError(404, 'NOT_FOUND', 'The teacher account was not found.');
+    rejectReturnToPending(teacher, input.status);
+    const approving = input.status === 'APPROVED' && awaitingApproval(teacher);
     const updated = await prisma.$transaction(async tx => {
       const college = input.collegeId !== undefined || input.department !== undefined
         ? await resolveCollegeSelection(tx, input, {
@@ -482,6 +551,9 @@ export function createDataRouter(prisma, {
           existingDepartment: teacher.department
         })
         : null;
+      if (approving) {
+        await approveTeachers(tx, req.user, [{ ...teacher, fullName: input.fullName, email: input.email, staffId: input.staffId }]);
+      }
       const account = await tx.user.update({
         where: { id: teacher.id },
         data: {
@@ -502,15 +574,25 @@ export function createDataRouter(prisma, {
       });
       return account;
     });
-    res.json({ teacher: serializeTeacher(updated) });
+    res.json({
+      teacher: serializeTeacher(updated),
+      ...(approving ? { emailNotification: await emailDecision(req, updated, 'APPROVED') } : {})
+    });
   }));
 
   router.patch('/teachers/:identifier/status', requireRole('ADMIN'), asyncHandler(async (req, res) => {
     const { status } = z.object({ status: z.enum(['APPROVED', 'PENDING', 'REJECTED', 'INACTIVE']) }).parse(req.body);
     const teacher = await prisma.user.findFirst({
-      where: { role: 'TEACHER', OR: [{ id: req.params.identifier }, { staffId: req.params.identifier }] }
+      where: { role: 'TEACHER', OR: [{ id: req.params.identifier }, { staffId: req.params.identifier }] },
+      include: { registration: true }
     });
     if (!teacher) throw new HttpError(404, 'NOT_FOUND', 'The teacher account was not found.');
+    rejectReturnToPending(teacher, status);
+    if (status === 'APPROVED' && awaitingApproval(teacher)) {
+      const [approved] = await prisma.$transaction(tx => approveTeachers(tx, req.user, [teacher]));
+      res.json({ emailNotification: await emailDecision(req, approved, 'APPROVED') });
+      return;
+    }
     await prisma.$transaction(async tx => {
       await tx.user.update({ where: { id: teacher.id }, data: { status } });
       await syncPendingRegistration(tx, teacher.id, status);
@@ -530,21 +612,32 @@ export function createDataRouter(prisma, {
         role: 'TEACHER',
         OR: [{ id: { in: input.identifiers } }, { staffId: { in: input.identifiers } }]
       };
-    const count = await prisma.$transaction(async tx => {
-      const users = await tx.user.findMany({ where, select: { id: true } });
-      const result = await tx.user.updateMany({ where, data: { status: input.status } });
-      if (input.status === 'APPROVED' && users.length) {
-        await tx.teacherRegistration.updateMany({
-          where: { userId: { in: users.map(user => user.id) }, status: 'PENDING' },
-          data: { status: 'APPROVED', decidedAt: new Date() }
+    const { updated, approved } = await prisma.$transaction(async tx => {
+      const users = await tx.user.findMany({
+        where,
+        select: {
+          id: true, staffId: true, fullName: true, email: true, department: true, status: true,
+          registration: { select: { status: true } }
+        }
+      });
+      const toApprove = input.status === 'APPROVED' ? users.filter(awaitingApproval) : [];
+      const others = users.filter(user => !toApprove.includes(user));
+      const approvedTeachers = toApprove.length ? await approveTeachers(tx, req.user, toApprove) : [];
+      if (others.length) {
+        await tx.user.updateMany({ where: { id: { in: others.map(user => user.id) } }, data: { status: input.status } });
+        await tx.auditLog.createMany({
+          data: others.map(user => auditData(req.user, 'UPDATE', `Changed ${user.fullName}'s account status to ${displayStatus(input.status)}`, user.email))
         });
       }
-      await tx.auditLog.create({
-        data: auditData(req.user, 'UPDATE', `Changed ${result.count} teacher account status(es) to ${displayStatus(input.status)}`, input.identifiers.join(', '))
-      });
-      return result.count;
-    });
-    res.json({ updated: count });
+      return { updated: users.length, approved: approvedTeachers };
+    }, { timeout: 60_000 });
+
+    let emailsFailed = 0;
+    for (let start = 0; start < approved.length; start += 5) {
+      const results = await Promise.all(approved.slice(start, start + 5).map(teacher => emailDecision(req, teacher, 'APPROVED')));
+      emailsFailed += results.filter(result => result === 'failed').length;
+    }
+    res.json({ updated, approved: approved.length, emailsFailed });
   }));
 
   router.patch('/registrations/:id', requireRole('ADMIN'), asyncHandler(async (req, res) => {
@@ -570,38 +663,12 @@ export function createDataRouter(prisma, {
         where: { id: registration.userId },
         data: { status, ...(staffId ? { staffId } : {}) }
       });
-      await tx.notification.create({
-        data: {
-          userId: registration.userId,
-          title: `Teacher registration ${status.toLowerCase()}`,
-          detail: status === 'APPROVED' ? 'Your teacher account is ready to use.' : 'Your teacher access request was not approved.'
-        }
-      });
-      await tx.auditLog.create({
-        data: auditData(req.user, status, `${displayStatus(status)} teacher registration for ${registration.user.fullName}`, registration.user.email)
-      });
-      return { registration, user };
+      await tx.notification.create({ data: decisionNotification(registration.userId, status) });
+      await tx.auditLog.create({ data: decisionAudit(req.user, registration.user, status) });
+      return user;
     });
 
-    let emailNotification = 'submitted';
-    try {
-      await sendTeacherRegistrationDecisionEmail(result.registration.user.email, {
-        status,
-        fullName: result.registration.user.fullName,
-        department: result.registration.user.department,
-        staffId: result.user.staffId || '',
-        loginUrl: loginUrlFor(req)
-      });
-    } catch (error) {
-      emailNotification = 'failed';
-      if (error instanceof EmailDeliveryError) {
-        console.error('Brevo registration decision email failed:', error.code, error.status || '');
-      } else {
-        console.error('Brevo registration decision email failed.');
-      }
-    }
-
-    res.json({ emailNotification });
+    res.json({ emailNotification: await emailDecision(req, result, status) });
   }));
 
   router.patch('/attendance/:id', requireRole('TEACHER'), asyncHandler(async (req, res) => {

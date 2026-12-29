@@ -14,6 +14,8 @@
   import { navigate, routeLocation, watchHistory } from './utils/router.js';
   import { dashboardPath, pathForPage, resolvePortalRoute } from './utils/routes.js';
   import { exportCsv } from './utils/export.js';
+  import { manilaDate, manilaTime } from './utils/manila-time.js';
+  import { enrollmentsOf, isEnrolled } from './utils/enrollments.js';
   import {
     LayoutDashboard, Users, GraduationCap, Clock3, ClipboardList, Activity,
     Settings, Search, Bell, ChevronDown, Menu, X, LogOut, PanelLeftClose,
@@ -62,7 +64,7 @@
   let searchText = '';
   let selectedTab = 'Attendance';
   let selectedClass = '';
-  let selectedDate = new Date().toISOString().slice(0, 10);
+  let selectedDate = manilaDate();
   let showModal = false;
   let modalTitle = '';
   let notice = '';
@@ -239,12 +241,16 @@
   $: visibleTeachers = sortRecords(filteredTeachers).slice((currentPage - 1) * pageSize, currentPage * pageSize);
   $: studentTotalPages = Math.max(1, Math.ceil(filteredStudents.length / studentPageSize));
   $: visibleStudents = sortRecords(filteredStudents).slice((studentCurrentPage - 1) * studentPageSize, studentCurrentPage * studentPageSize);
+  $: teacherVisibleStudents = sortRecords(filteredStudents).slice((currentPage - 1) * pageSize, currentPage * pageSize);
   $: allVisibleStudentsSelected = visibleStudents.length > 0 && visibleStudents.every(student => selectedStudentIds.includes(student.id));
   $: teacherCount = teachers.filter(t => t.role === 'Teacher' && t.status === 'Approved' && t.active !== false).length;
   $: studentCount = students.filter(s => s.status === 'Active').length;
   $: pendingCount = registrations.filter(r => r.status === 'Pending').length;
   $: rejectedRegistrationCount = registrations.filter(r => r.status === 'Rejected').length;
   $: teacherFormValid = isTeacherFormValid(formValues);
+  $: teacherStatusOptions = modalRecord && modalRecord.status !== 'Pending'
+    ? [...new Set(['Approved', 'Inactive', modalRecord.status])]
+    : ['Approved', 'Pending'];
   $: inactiveCount = teachers.filter(t => t.status === 'Inactive').length;
   $: rejectedCount = teachers.filter(t => t.status === 'Rejected').length;
   $: reportPeriods = [...new Set(grades.map(item => item.period).filter(Boolean))];
@@ -544,7 +550,7 @@
       && /^\d+$/.test(String(values.id || '').trim())
       && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
       && String(values.collegeId || '').trim()
-      && ['APPROVED', 'PENDING'].includes(String(values.status || '').toUpperCase())
+      && ['APPROVED', 'PENDING', 'INACTIVE', 'REJECTED'].includes(String(values.status || '').toUpperCase())
     );
   }
   function updateTeacherFieldError(event, validate = false) {
@@ -561,14 +567,20 @@
   }
   async function mutatePortalData(path, options, successMessage) {
     try {
-      await apiRequest(path, options);
+      const result = await apiRequest(path, options);
       await refreshPortalData();
-      if (successMessage) notify(successMessage);
+      if (successMessage) notify(typeof successMessage === 'function' ? successMessage(result) : successMessage);
       return true;
     } catch (error) {
       notify(error.message);
       return false;
     }
+  }
+  function approvalEmailMessage(result) {
+    if (!result?.emailNotification) return '';
+    return result.emailNotification === 'submitted'
+      ? ' An email notification was submitted to the applicant.'
+      : ' The applicant email could not be submitted. Please follow up with the applicant.';
   }
   function authErrorMessage(error) {
     const messages = {
@@ -664,7 +676,7 @@
     currentPage = 1;
   }
   function exportRecords(filename, records) {
-    if (exportCsv(filename, records)) notify(`${filename} downloaded.`);
+    if (exportCsv(filename, records.map(({ enrollments, ...record }) => record))) notify(`${filename} downloaded.`);
     else notify('There are no records to export.');
   }
   function openModal(title, record = null, mode = 'generic') {
@@ -741,7 +753,7 @@
           modalRecord ? `/api/data/teachers/${encodeURIComponent(identifier)}` : '/api/data/teachers',
           { method: modalRecord ? 'PATCH' : 'POST', body },
           modalRecord
-            ? 'Teacher account updated.'
+            ? result => `Teacher account updated.${approvalEmailMessage(result)}`
             : 'Teacher account added. A password reset email was sent.'
         );
         if (saved) {
@@ -832,7 +844,7 @@
       const saved = await mutatePortalData(
         `/api/data/teachers/${encodeURIComponent(record.accountId || record.id)}/status`,
         { method: 'PATCH', body: { status: active ? 'APPROVED' : 'INACTIVE' } },
-        type === 'delete-teacher' ? 'Teacher account deactivated; its records were retained.' : `Teacher account ${active ? 'activated' : 'deactivated'}.`
+        type === 'delete-teacher' ? 'Teacher account deactivated; its records were retained.' : result => `Teacher account ${active ? 'activated' : 'deactivated'}.${approvalEmailMessage(result)}`
       );
       if (saved) {
         if (type === 'delete-teacher') selectedRows = selectedRows.filter(id => id !== record.id);
@@ -848,7 +860,7 @@
       const saved = await mutatePortalData('/api/data/teacher-bulk-status', {
         method: 'PATCH',
         body: { identifiers, status }
-      }, `${record.length} selected account(s) updated.`);
+      }, result => `${record.length} selected account(s) updated.${result?.emailsFailed ? ` The approval email could not be submitted for ${result.emailsFailed} teacher(s).` : ''}`);
       if (saved) {
         selectedRows = selectedRows.filter(id => !record.includes(id));
         closeModal();
@@ -955,20 +967,27 @@
     event.preventDefault();
     const lookup = rfidValue.trim().toLowerCase();
     const student = students.find(item => String(item.id || '').toLowerCase() === lookup || String(item.rfid || '').toLowerCase() === lookup);
-    if (!student || student.className !== selectedClass || (attendanceSection !== 'All Sections' && student.section !== attendanceSection)) {
+    const matches = enrollmentsOf(student).filter(item => item.className === selectedClass
+      && (attendanceSection === 'All Sections' || item.section === attendanceSection));
+    if (!matches.length) {
       rfidFeedback = 'No matching student found in this class and section.';
       return;
     }
-    const existing = attendance.find(item => item.id === student.id && item.className === selectedClass && item.date === selectedDate);
+    if (matches.length > 1) {
+      rfidFeedback = `${student.name} is in more than one section of this class. Choose a section first.`;
+      return;
+    }
+    const [enrollment] = matches;
+    const existing = attendance.find(item => item.id === student.id && item.sectionId === enrollment.sectionId && item.date === selectedDate);
     if (existing && existing.status !== 'Absent') {
       rfidFeedback = `${student.name} is already marked ${existing.status.toLowerCase()}.`;
       rfidValue = '';
       return;
     }
-    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const time = manilaTime();
     const saved = await mutatePortalData('/api/data/attendance/scan', {
       method: 'POST',
-      body: { studentId: student.id, sectionId: student.sectionId, date: selectedDate, time }
+      body: { studentId: student.id, sectionId: enrollment.sectionId, date: selectedDate, time }
     });
     if (!saved) return;
     rfidFeedback = `${student.name} marked present at ${time}.`;
@@ -1306,7 +1325,7 @@
                   <td><div class="row-actions">
                     <button class="icon-btn row-action" type="button" aria-label={`View ${t.name}`} onclick={() => openTeacherDetails(t)}><Eye size={16}/></button>
                     <button class="icon-btn row-action" type="button" aria-label={`Edit ${t.name}`} onclick={() => openTeacherForm(t)}><Pencil size={15}/></button>
-                    <button class="icon-btn row-action" type="button" aria-label={`${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}`} onclick={() => askConfirmation('teacher-status', t, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} account`, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}'s account?`)}><RefreshCw size={15}/></button>
+                    <button class="icon-btn row-action" type="button" aria-label={`${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}`} onclick={() => askConfirmation('teacher-status', t, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} account`, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}'s account?${t.status === 'Pending' ? ' This approves the registration, assigns a staff ID if needed, and emails the teacher.' : ''}`)}><RefreshCw size={15}/></button>
                     <button class="icon-btn row-action" type="button" aria-label={`Deactivate ${t.name} and retain records`} onclick={() => askConfirmation('delete-teacher', t, 'Deactivate teacher account', `Deactivate ${t.name}'s account? Existing records will be retained.`)}><Trash2 size={15}/></button>
                   </div></td>
                 </tr>
@@ -1472,8 +1491,8 @@
         <PageTitle icon={GraduationCap} title="Students" subtitle={isAdmin ? 'View and manage student records.' : 'View your enrolled students.'} action="Export List" onAction={() => exportRecords('students.csv', filteredStudents)}/>
         <section class="panel table-panel">
           <div class="toolbar"><div class="search-field"><Search size={16}/><input id="page-search" bind:value={searchText} oninput={() => currentPage = 1} placeholder="Search student name or ID..."/></div><select bind:value={studentProgramFilter} onchange={() => currentPage = 1}><option>All Programs</option>{#each [...new Set(students.map(student => student.program))] as program}<option>{program}</option>{/each}</select><select bind:value={studentYearFilter} onchange={() => currentPage = 1}><option>All Year Levels</option>{#each [...new Set(students.map(student => student.year))] as year}<option>{year}</option>{/each}</select></div>
-          <div class="table-scroll"><table><thead><tr><th><input type="checkbox" checked={visibleStudents.length > 0 && visibleStudents.every(s => selectedRows.includes(s.id))} onchange={() => toggleAllRows(visibleStudents)} aria-label="Select all visible students"/></th><th><button class="sort-button" onclick={() => sortBy('id')}>Student ID ↕</button></th><th><button class="sort-button" onclick={() => sortBy('name')}>Name ↕</button></th><th><button class="sort-button" onclick={() => sortBy('program')}>Program ↕</button></th><th><button class="sort-button" onclick={() => sortBy('year')}>Year Level ↕</button></th><th>Status</th><th>Actions</th></tr></thead><tbody>{#each visibleStudents as s}<tr><td><input type="checkbox" checked={selectedRows.includes(s.id)} onchange={() => toggleRow(s.id)} aria-label={`Select ${s.name}`}/></td><td>{s.id}</td><td><button class="table-link" onclick={() => openStudentDetails(s)}><strong>{s.name}</strong></button></td><td>{s.program}</td><td>{s.year}</td><td><span class="status approved">{s.status}</span></td><td><button class="icon-btn row-action" aria-label={`View ${s.name}`} onclick={() => openStudentDetails(s)}><Eye size={16}/></button></td></tr>{:else}<tr><td colspan="7" class="empty-table">No students match these filters.</td></tr>{/each}</tbody></table></div>
-          <div class="table-footer"><span>Rows per page <select value={pageSize} onchange={changePageSize}><option value="10">10</option><option value="25">25</option><option value="50">50</option></select></span><span>{filteredStudents.length ? (currentPage - 1) * pageSize + 1 : 0}–{Math.min(currentPage * pageSize, filteredStudents.length)} of {filteredStudents.length}</span><button class="pagination" disabled={currentPage === 1} onclick={() => currentPage -= 1}><ChevronLeft size={14}/></button><span>Page {currentPage} of {Math.max(1, Math.ceil(filteredStudents.length / pageSize))}</span><button class="pagination" disabled={currentPage >= Math.ceil(filteredStudents.length / pageSize)} onclick={() => currentPage += 1}><ChevronRight size={14}/></button></div>
+          <div class="table-scroll"><table><thead><tr><th><input type="checkbox" checked={teacherVisibleStudents.length > 0 && teacherVisibleStudents.every(s => selectedRows.includes(s.id))} onchange={() => toggleAllRows(teacherVisibleStudents)} aria-label="Select all visible students"/></th><th><button class="sort-button" onclick={() => sortBy('id')}>Student ID ↕</button></th><th><button class="sort-button" onclick={() => sortBy('name')}>Name ↕</button></th><th><button class="sort-button" onclick={() => sortBy('program')}>Program ↕</button></th><th><button class="sort-button" onclick={() => sortBy('year')}>Year Level ↕</button></th><th>Status</th><th>Actions</th></tr></thead><tbody>{#each teacherVisibleStudents as s}<tr><td><input type="checkbox" checked={selectedRows.includes(s.id)} onchange={() => toggleRow(s.id)} aria-label={`Select ${s.name}`}/></td><td>{s.id}</td><td><button class="table-link" onclick={() => openStudentDetails(s)}><strong>{s.name}</strong></button></td><td>{s.program}</td><td>{s.year}</td><td><span class="status approved">{s.status}</span></td><td><button class="icon-btn row-action" aria-label={`View ${s.name}`} onclick={() => openStudentDetails(s)}><Eye size={16}/></button></td></tr>{:else}<tr><td colspan="7" class="empty-table">No students match these filters.</td></tr>{/each}</tbody></table></div>
+          <div class="table-footer"><span>Rows per page <select value={pageSize} onchange={changePageSize}><option value={10}>10</option><option value={25}>25</option><option value={50}>50</option></select></span><span>{filteredStudents.length ? (currentPage - 1) * pageSize + 1 : 0}–{Math.min(currentPage * pageSize, filteredStudents.length)} of {filteredStudents.length}</span><button class="pagination" disabled={currentPage === 1} onclick={() => currentPage -= 1}><ChevronLeft size={14}/></button><span>Page {currentPage} of {Math.max(1, Math.ceil(filteredStudents.length / pageSize))}</span><button class="pagination" disabled={currentPage >= Math.ceil(filteredStudents.length / pageSize)} onclick={() => currentPage += 1}><ChevronRight size={14}/></button></div>
         </section>
 
       {:else if page === 'Pending Approvals' && isAdmin}
@@ -1555,7 +1574,7 @@
       {:else if page === 'Classes & Sections'}
         <PageTitle icon={BookOpen} title="Classes & Sections" subtitle="Manage your assigned classes and sections." action="View Class Details" onAction={() => openModal('Class Details', selectedClassData, 'class-view')}/>
         <div class="tabs"><button class:chosen={selectedTab === 'My Classes'} onclick={() => selectedTab = 'My Classes'}>My Classes</button><button class:chosen={selectedTab === 'All Sections'} onclick={() => selectedTab = 'All Sections'}>All Sections</button></div>
-        <div class="classes-layout"><section class="panel class-list">{#each classes as c}<button class:class-selected={selectedClass === c.name} class="class-choice" onclick={() => { selectedClass = c.name; selectedSection = 'All Sections'; }}><span><BookOpen size={19}/></span><div><strong>{c.name}</strong><small>{c.sections} sections</small></div></button>{:else}<p class="empty-inline">No classes have been assigned yet.</p>{/each}</section><section class="panel class-detail"><div class="class-detail-heading"><div><h3>{selectedClassData?.name || 'No class selected'}</h3><span class="role-pill">{selectedClassData?.sections || 0} sections</span></div></div>{#if selectedClassData}<div class="detail-grid"><div><small>Course</small><strong>{selectedClassData.course}</strong></div><div><small>Year Level</small><strong>{selectedClassData.year}</strong></div><div><small>Schedule</small><strong>{selectedClassData.schedule}</strong></div></div><div class="section-table"><div class="section-row section-header"><span>Section</span><span>Actions</span></div>{#each selectedClassData.sectionNames || [] as section}<div class="section-row"><span>{section}</span><button class="primary tiny" onclick={() => { selectedSection = section; selectedTab = 'All Sections'; }}>View Roster</button></div>{/each}</div>{#if selectedTab === 'All Sections'}<section class="roster-panel"><div class="panel-heading"><h3>{selectedSection === 'All Sections' ? 'Enrolled Students' : `${selectedSection} Roster`}</h3><div class="search-field"><Search size={14}/><input bind:value={rosterSearch} placeholder="Search roster..."/></div></div><div class="table-scroll"><table><thead><tr><th>Student ID</th><th>Name</th><th>Program</th><th>Year</th></tr></thead><tbody>{#each students.filter(student => student.className === selectedClassData.name && (selectedSection === 'All Sections' || student.section === selectedSection) && `${student.id} ${student.name}`.toLowerCase().includes(rosterSearch.toLowerCase())) as student}<tr><td>{student.id}</td><td>{student.name}</td><td>{student.program}</td><td>{student.year}</td></tr>{:else}<tr><td colspan="4" class="empty-table">No students are enrolled in this roster.</td></tr>{/each}</tbody></table></div></section>{/if}{:else}<p class="empty-inline">Select a class to view its sections.</p>{/if}</section></div>
+        <div class="classes-layout"><section class="panel class-list">{#each classes as c}<button class:class-selected={selectedClass === c.name} class="class-choice" onclick={() => { selectedClass = c.name; selectedSection = 'All Sections'; }}><span><BookOpen size={19}/></span><div><strong>{c.name}</strong><small>{c.sections} sections</small></div></button>{:else}<p class="empty-inline">No classes have been assigned yet.</p>{/each}</section><section class="panel class-detail"><div class="class-detail-heading"><div><h3>{selectedClassData?.name || 'No class selected'}</h3><span class="role-pill">{selectedClassData?.sections || 0} sections</span></div></div>{#if selectedClassData}<div class="detail-grid"><div><small>Course</small><strong>{selectedClassData.course}</strong></div><div><small>Year Level</small><strong>{selectedClassData.year}</strong></div><div><small>Schedule</small><strong>{selectedClassData.schedule}</strong></div></div><div class="section-table"><div class="section-row section-header"><span>Section</span><span>Actions</span></div>{#each selectedClassData.sectionNames || [] as section}<div class="section-row"><span>{section}</span><button class="primary tiny" onclick={() => { selectedSection = section; selectedTab = 'All Sections'; }}>View Roster</button></div>{/each}</div>{#if selectedTab === 'All Sections'}<section class="roster-panel"><div class="panel-heading"><h3>{selectedSection === 'All Sections' ? 'Enrolled Students' : `${selectedSection} Roster`}</h3><div class="search-field"><Search size={14}/><input bind:value={rosterSearch} placeholder="Search roster..."/></div></div><div class="table-scroll"><table><thead><tr><th>Student ID</th><th>Name</th><th>Program</th><th>Year</th></tr></thead><tbody>{#each students.filter(student => isEnrolled(student, selectedClassData.name, selectedSection) && `${student.id} ${student.name}`.toLowerCase().includes(rosterSearch.toLowerCase())) as student}<tr><td>{student.id}</td><td>{student.name}</td><td>{student.program}</td><td>{student.year}</td></tr>{:else}<tr><td colspan="4" class="empty-table">No students are enrolled in this roster.</td></tr>{/each}</tbody></table></div></section>{/if}{:else}<p class="empty-inline">Select a class to view its sections.</p>{/if}</section></div>
 
       {:else if page === 'Reports'}
         <PageTitle icon={FileBarChart} title="Reports & Analytics" subtitle="View reports and analytics for your classes." action="Export Report" onAction={() => exportRecords(`${selectedTab.toLowerCase().replaceAll(' ', '-')}-report.csv`, selectedTab === 'Grades' || selectedTab === 'Student Performance' ? reportGrades : reportAttendance)}/>
@@ -1880,7 +1899,7 @@
         </label>
         <label class="teacher-form-field teacher-status-field">
           <span>Account Status</span>
-          <span class="teacher-input-wrap"><ShieldCheck size={16}/><select name="status" bind:value={formValues.status} required><option>Approved</option><option>Pending</option></select></span>
+          <span class="teacher-input-wrap"><ShieldCheck size={16}/><select name="status" bind:value={formValues.status} required>{#each teacherStatusOptions as status}<option>{status}</option>{/each}</select></span>
         </label>
       </fieldset>
       <div class="modal-actions">
@@ -1912,8 +1931,8 @@
     </form>
   {:else if modalMode === 'confirm'}<p>{formValues.detail}</p><div class="modal-actions"><button class="outline-btn" disabled={bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}>Cancel</button><button class="primary danger-action" disabled={bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={runConfirmation}>{#if bulkRegistrationSubmitting}<RefreshCw size={15}/>Approving...{:else if registrationDecisionSubmitting}<RefreshCw size={15}/>Saving...{:else}Confirm{/if}</button></div>
   {:else if modalMode === 'teacher-view'}<div class="record-details"><p><strong>Staff ID</strong><span>{modalRecord.id}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>Role / Status</strong><span>{modalRecord.role} · {modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button><button class="primary" onclick={() => openTeacherForm(modalRecord)}>Edit Teacher</button></div>
-  {:else if modalMode === 'student-view'}<div class="record-details"><p><strong>Student ID</strong><span>{modalRecord.id}</span></p><p><strong>Program / Year</strong><span>{modalRecord.program} · {modalRecord.year}</span></p><p><strong>Enrollment</strong><span>{modalRecord.status}</span></p><p><strong>Class / Section</strong><span>{modalRecord.className || '—'} · {modalRecord.section || '—'}</span></p><p><strong>RFID</strong><span>{modalRecord.rfid || 'Not assigned'}</span></p><strong>Academic records</strong>{#each grades.filter(item => item.studentId === modalRecord.id) as grade}<p><span>{grade.period} · {grade.className}</span><span>{Math.round((grade.quizzes + grade.examinations + grade.activities + grade.assessments) / 4)}% average</span></p>{:else}<p>No academic records available.</p>{/each}<strong>Recent attendance</strong>{#each attendance.filter(item => item.id === modalRecord.id).slice(0, 5) as item}<p><span>{item.date}</span><span>{item.status} · {item.time}</span></p>{:else}<p>No attendance history.</p>{/each}</div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>
+  {:else if modalMode === 'student-view'}<div class="record-details"><p><strong>Student ID</strong><span>{modalRecord.id}</span></p><p><strong>Program / Year</strong><span>{modalRecord.program} · {modalRecord.year}</span></p><p><strong>Enrollment</strong><span>{modalRecord.status}</span></p><p><strong>Class / Section</strong><span>{enrollmentsOf(modalRecord).map(item => `${item.className} · ${item.section}`).join(', ') || '—'}</span></p><p><strong>RFID</strong><span>{modalRecord.rfid || 'Not assigned'}</span></p><strong>Academic records</strong>{#each grades.filter(item => item.studentId === modalRecord.id) as grade}<p><span>{grade.period} · {grade.className}</span><span>{Math.round((grade.quizzes + grade.examinations + grade.activities + grade.assessments) / 4)}% average</span></p>{:else}<p>No academic records available.</p>{/each}<strong>Recent attendance</strong>{#each attendance.filter(item => item.id === modalRecord.id).slice(0, 5) as item}<p><span>{item.date}</span><span>{item.status} · {item.time}</span></p>{:else}<p>No attendance history.</p>{/each}</div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>
   {:else if modalMode === 'registration-view'}<div class="record-details"><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Submitted</strong><span>{modalRecord.submitted || '—'}</span></p><p><strong>Status</strong><span>{modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button>{#if modalRecord.status === 'Pending'}<button class="outline-btn" onclick={() => startRegistrationDecision(modalRecord, false)}>Reject</button><button class="primary" onclick={() => startRegistrationDecision(modalRecord, true)}>Approve</button>{/if}</div>
-  {:else if modalMode === 'class-view'}{#if modalRecord}<div class="record-details"><p><strong>Course</strong><span>{modalRecord.course}</span></p><p><strong>Year level</strong><span>{modalRecord.year}</span></p><p><strong>Schedule</strong><span>{modalRecord.schedule}</span></p><strong>Sections</strong>{#each modalRecord.sectionNames as section}<p><span>{section}</span><span>{students.filter(student => student.className === modalRecord.name && student.section === section).length} students</span></p>{/each}</div>{:else}<p>No class details are available.</p>{/if}<div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>
+  {:else if modalMode === 'class-view'}{#if modalRecord}<div class="record-details"><p><strong>Course</strong><span>{modalRecord.course}</span></p><p><strong>Year level</strong><span>{modalRecord.year}</span></p><p><strong>Schedule</strong><span>{modalRecord.schedule}</span></p><strong>Sections</strong>{#each modalRecord.sectionNames as section}<p><span>{section}</span><span>{students.filter(student => isEnrolled(student, modalRecord.name, section)).length} students</span></p>{/each}</div>{:else}<p>No class details are available.</p>{/if}<div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>
   {:else}<p>No additional details are available for this record.</p><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>{/if}</div></div>{/if}
 
