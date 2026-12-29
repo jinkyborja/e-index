@@ -115,7 +115,7 @@ export function createApp({
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
     if (error instanceof HttpError) {
-      return res.status(error.status).json({ error: { code: error.code, message: error.message } });
+      return res.status(error.status).json({ error: { code: error.code, message: error.message, details: error.details } });
     }
     if (error?.name === 'ZodError') {
       return res.status(400).json({
@@ -144,7 +144,8 @@ export function createApp({
     if (['P2021', 'P2022'].includes(error?.code)) {
       return res.status(503).json({ error: { code: 'DATABASE_SCHEMA_NOT_READY', message: 'A required database update has not been applied.' } });
     }
-    if (['P1000', 'P1001', 'P1002', 'P1003', 'P1008', 'P1010', 'P1011', 'P1017', 'ECONNREFUSED', 'ENOTFOUND'].includes(error?.code)) {
+    if (['P1000', 'P1001', 'P1002', 'P1003', 'P1008', 'P1010', 'P1011', 'P1017', 'ECONNREFUSED', 'ENOTFOUND'].includes(error?.code)
+      || error?.name === 'PrismaClientInitializationError') {
       return res.status(503).json({ error: { code: 'DATABASE_UNAVAILABLE', message: 'The database is temporarily unavailable.' } });
     }
     console.error('Unhandled API error:', error);

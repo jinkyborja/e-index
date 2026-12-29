@@ -8,13 +8,15 @@
   import PageTitle from './components/PageTitle.svelte';
   import AdminDashboard from './components/AdminDashboard.svelte';
   import TeacherDashboard from './components/TeacherDashboard.svelte';
+  import StudentForm from './components/StudentForm.svelte';
+  import StudentImport from './components/StudentImport.svelte';
   import { get } from 'svelte/store';
   import { appData, setAppData, clearAppData } from './stores/appData.js';
   import { apiRequest, onSessionExpired } from './utils/api.js';
   import { navigate, routeLocation, watchHistory } from './utils/router.js';
   import { dashboardPath, pathForPage, resolvePortalRoute } from './utils/routes.js';
   import { exportCsv } from './utils/export.js';
-  import { manilaDate, manilaTime } from '../shared/manila-time.js';
+  import { academicYear, manilaDate, manilaDateTime, manilaTime } from '../shared/manila-time.js';
   import { MAX_CONFIRMATION_REFERENCE_LENGTH, MAX_EMAIL_LENGTH, MAX_REMARKS_LENGTH } from '../shared/limits.js';
   import { MAX_PHOTO_BYTES, PHOTO_SIZE_MESSAGE, PHOTO_TYPES, PHOTO_TYPE_MESSAGE } from '../shared/profile-photo.js';
   import { attendanceShares, countAttendance, donutStyle } from './utils/attendance-shares.js';
@@ -106,6 +108,7 @@
   let collegeActivationReference = '';
   let collegeActivationSubmitting = false;
   let teacherFormSubmitting = false;
+  let studentSaving = false;
   let bulkRegistrationSubmitting = false;
   let confirmationSubmitting = false;
   let authSubmitting = false;
@@ -256,7 +259,7 @@
   $: rejectedCount = teachers.filter(t => t.status === 'Rejected').length;
   $: reportPeriods = [...new Set(grades.map(item => item.period).filter(Boolean))];
   $: if (reportPeriods.length && !reportPeriods.includes(reportPeriod)) reportPeriod = reportPeriods[0];
-  $: currentAcademicYear = `${new Date().getFullYear()}-${new Date().getFullYear() + 1}`;
+  const currentAcademicYear = academicYear();
   $: approvalRate = calculateApprovalRate(teachers, registrations);
   $: settingsKey = isAdmin ? 'admin' : `teacher:${currentUser?.email || 'default'}`;
   $: userSettings = $appData.settings[settingsKey] || {
@@ -291,8 +294,8 @@
   $: filteredAudit = audit.filter(record => `${record.type} ${record.action} ${record.detail} ${record.target} ${record.actor}`.toLowerCase().includes(auditSearch.toLowerCase())
     && (auditTypeFilter === 'All actions' || record.type === auditTypeFilter.toUpperCase())
     && (auditActorFilter === 'All actors' || record.actor === auditActorFilter)
-    && (!auditFrom || new Date(record.time) >= new Date(`${auditFrom}T00:00:00`))
-    && (!auditTo || new Date(record.time) <= new Date(`${auditTo}T23:59:59`)));
+    && (!auditFrom || manilaDate(new Date(record.time)) >= auditFrom)
+    && (!auditTo || manilaDate(new Date(record.time)) <= auditTo));
 
   function go(label) {
     const role = get(authUser)?.role;
@@ -315,6 +318,7 @@
     selectedRows = [];
     selectedStudentIds = [];
     selectedRegistrationIds = [];
+    openStudentMenuId = null;
     if (label === 'Settings') {
       selectedTab = 'Profile';
       loadSettingsDraft();
@@ -400,7 +404,7 @@
     checkSession();
   }
   function focusPageSearch() {
-    const searchField = document.getElementById('page-search');
+    const searchField = ['page-search', 'student-record-search', 'registration-search'].map(id => document.getElementById(id)).find(Boolean);
     if (searchField) {
       searchField.focus();
       return;
@@ -702,8 +706,43 @@
       ? selectedStudentIds.filter(id => !ids.includes(id))
       : [...new Set([...selectedStudentIds, ...ids])];
   }
-  function handleStudentWriteUnavailable(action) {
-    notify(`${action} is not available in the current student API. No records were changed.`);
+  function closeStudentMenu(event) {
+    if (openStudentMenuId === null) return;
+    if (event.type === 'keydown' ? event.key === 'Escape' : !event.target.closest('.students-more-wrap')) openStudentMenuId = null;
+  }
+  function openStudentForm(record = null) {
+    openModal(record ? 'Edit Student' : 'Add Student', record, 'student-form');
+  }
+  async function saveStudent(body) {
+    if (studentSaving) return;
+    studentSaving = true;
+    const saved = await mutatePortalData(
+      modalRecord ? `/api/data/students/${encodeURIComponent(modalRecord.id)}` : '/api/data/students',
+      { method: modalRecord ? 'PATCH' : 'POST', body },
+      modalRecord ? 'Student updated.' : 'Student added.'
+    );
+    studentSaving = false;
+    if (saved) closeModal();
+  }
+  async function importStudents(rows) {
+    studentSaving = true;
+    try {
+      const { imported } = await apiRequest('/api/data/students/import', { method: 'POST', body: { students: rows } });
+      studentSaving = false;
+      closeModal();
+      const message = `${imported} student${imported === 1 ? '' : 's'} imported.`;
+      try {
+        await refreshPortalData();
+        notify(message);
+      } catch (error) {
+        notify(`${message} The list could not refresh: ${error.message}`);
+      }
+      return null;
+    } catch (error) {
+      return { message: requestErrorMessage(error), problems: error.code === 'IMPORT_INVALID' ? error.details || [] : [] };
+    } finally {
+      studentSaving = false;
+    }
   }
   function handleStudentBulkAction(event) {
     const action = event.currentTarget.value;
@@ -732,7 +771,7 @@
     showModal = true;
   }
   function closeModal() {
-    if (collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
+    if (studentSaving || collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
     resetModal();
   }
   function resetModal() {
@@ -1197,7 +1236,7 @@
           <ArrowUpRight size={17} class="auth-feature-arrow"/>
         </div>
       </div>
-      <div class="auth-story-footer"><ShieldCheck size={15}/> A secure workspace for educators <span>·</span> AY 2026–2027</div>
+      <div class="auth-story-footer"><ShieldCheck size={15}/> A secure workspace for educators <span>·</span> AY {currentAcademicYear.replace('-', '–')}</div>
       <div class="auth-orb auth-orb-one"></div>
       <div class="auth-orb auth-orb-two"></div>
     </section>
@@ -1285,7 +1324,10 @@
                 <div class="auth-form-options"><label class="auth-remember"><input type="checkbox" bind:checked={rememberMe}/> Remember me</label><button type="button" class="auth-text-button" onclick={() => { forgotEmail = loginEmail; forgotPasswordMode = true; authError = ''; }}>Forgot password?</button></div>
               {/if}
               {#if authError}{#key authError}<p class="auth-error" role="alert">{authError}</p>{/key}{/if}
-              {#if authInitError}<p class="auth-error" role="alert">{authInitError}</p>{/if}
+              {#if authInitError}<p class="auth-error" role="alert">{authInitError}</p>
+              {:else if authMode === 'login' && collegeChoicesError}
+                <div class="auth-college-notice" role="alert"><AlertCircle size={16}/><p>E-Index is having trouble reaching its database, so signing in may not work right now. <button class="auth-text-button" type="button" disabled={collegeChoicesLoading} onclick={loadCollegeChoices}>Try again</button></p></div>
+              {/if}
               <button class="auth-submit" type="submit" disabled={!authReady || authSubmitting || (authMode === 'signup' && (collegeChoicesLoading || activeCollegeChoices.length === 0 || !signupCollegeId))}>{authMode === 'login' ? 'Sign in to your account' : 'Submit Request'} <ArrowRight size={17}/></button>
             </form>
           {/if}
@@ -1420,8 +1462,8 @@
               </div>
             </div>
             <div class="students-header-actions">
-              <button class="students-button students-button-secondary" type="button" onclick={() => handleStudentWriteUnavailable('Student import')}><Upload size={16}/>Import Students</button>
-              <button class="students-button students-button-primary" type="button" onclick={() => handleStudentWriteUnavailable('Adding students')}><Plus size={16}/>Add Student</button>
+              <button class="students-button students-button-secondary" type="button" onclick={() => openModal('Import Students', null, 'student-import')}><Upload size={16}/>Import Students</button>
+              <button class="students-button students-button-primary" type="button" onclick={() => openStudentForm()}><Plus size={16}/>Add Student</button>
             </div>
           </header>
 
@@ -1457,10 +1499,12 @@
                 <Search size={16}/>
                 <input id="student-record-search" bind:value={searchText} oninput={() => studentCurrentPage = 1} aria-label="Search by student name, program, or ID" placeholder="Search name, program, or ID..."/>
               </label>
-              <select aria-label="Filter by college" bind:value={studentCollegeFilter} onchange={() => studentCurrentPage = 1} disabled={!studentCollegeOptions.length}>
-                <option>All Colleges</option>
-                {#each studentCollegeOptions as college}<option value={college}>{college}</option>{/each}
-              </select>
+              {#if studentCollegeOptions.length}
+                <select aria-label="Filter by college" bind:value={studentCollegeFilter} onchange={() => studentCurrentPage = 1}>
+                  <option>All Colleges</option>
+                  {#each studentCollegeOptions as college}<option value={college}>{college}</option>{/each}
+                </select>
+              {/if}
               <select aria-label="Filter by program" bind:value={studentProgramFilter} onchange={() => studentCurrentPage = 1}>
                 <option>All Programs</option>
                 {#each studentProgramOptions as program}<option value={program}>{program}</option>{/each}
@@ -1497,7 +1541,7 @@
                   <th scope="col" class="students-checkbox-cell"><input type="checkbox" checked={allVisibleStudentsSelected} onchange={() => toggleAllStudentRows(visibleStudents)} aria-label="Select all visible students"/></th>
                   <th scope="col"><button class="students-sort-button" type="button" onclick={() => sortBy('name')}>Student <span aria-hidden="true">↕</span></button></th>
                   <th scope="col"><button class="students-sort-button" type="button" onclick={() => sortBy('id')}>Student ID <span aria-hidden="true">↕</span></button></th>
-                  <th scope="col"><button class="students-sort-button" type="button" onclick={() => sortBy('collegeName')}>College / Department <span aria-hidden="true">↕</span></button></th>
+                  {#if studentCollegeOptions.length}<th scope="col"><button class="students-sort-button" type="button" onclick={() => sortBy('collegeName')}>College / Department <span aria-hidden="true">↕</span></button></th>{/if}
                   <th scope="col"><button class="students-sort-button" type="button" onclick={() => sortBy('program')}>Program <span aria-hidden="true">↕</span></button></th>
                   <th scope="col"><button class="students-sort-button" type="button" onclick={() => sortBy('year')}>Year Level <span aria-hidden="true">↕</span></button></th>
                   <th scope="col">Status</th>
@@ -1509,14 +1553,14 @@
                       <td class="students-checkbox-cell"><input type="checkbox" checked={selectedStudentIds.includes(student.id)} onchange={() => toggleStudentRow(student.id)} aria-label={`Select ${student.name}`}/></td>
                       <td><button class="students-name-link" type="button" onclick={() => openStudentDetails(student)}><span class="students-avatar">{student.name.split(' ').map(part => part[0]).slice(0, 2).join('')}</span><span><strong>{student.name}</strong><small>{student.email || student.className || student.section || 'Student'}</small></span></button></td>
                       <td class="students-id-cell">{student.id}</td>
-                      <td>{student.collegeName || student.college || student.department || '—'}</td>
+                      {#if studentCollegeOptions.length}<td>{student.collegeName || student.college || student.department || '—'}</td>{/if}
                       <td>{student.program || '—'}</td>
                       <td>{student.year || '—'}</td>
                       <td><span class:students-status-active={String(student.status).toLowerCase() === 'active'} class:students-status-inactive={String(student.status).toLowerCase() !== 'active'} class="students-status">{student.status || 'Unknown'}</span></td>
                       <td>
                         <div class="students-row-actions">
                           <button class="students-icon-action" type="button" aria-label={`View ${student.name}`} title="View student" onclick={() => openStudentDetails(student)}><Eye size={16}/></button>
-                          <button class="students-icon-action" type="button" aria-label={`Edit ${student.name}`} title="Edit student" onclick={() => handleStudentWriteUnavailable('Editing student records')}><Pencil size={15}/></button>
+                          <button class="students-icon-action" type="button" aria-label={`Edit ${student.name}`} title="Edit student" onclick={() => openStudentForm(student)}><Pencil size={15}/></button>
                           <div class="students-more-wrap">
                             <button class="students-icon-action" type="button" aria-label={`More actions for ${student.name}`} aria-expanded={openStudentMenuId === student.id} onclick={() => openStudentMenuId = openStudentMenuId === student.id ? null : student.id}><MoreHorizontal size={17}/></button>
                             {#if openStudentMenuId === student.id}
@@ -1530,7 +1574,7 @@
                       </td>
                     </tr>
                   {:else}
-                    <tr><td colspan="8" class="students-empty-row"><div class="students-empty-content"><span class="students-empty-icon"><GraduationCap size={22}/></span>{#if students.length}<strong>No student records found</strong><span>Try adjusting your search or filters.</span>{:else if portalDataLoaded}<strong>No students yet</strong><span>There are no student records in the system.</span>{:else if portalDataError}<strong>Students could not be loaded</strong><span>{portalDataError}</span>{:else}<strong>Loading students...</strong><span>Please wait.</span>{/if}</div></td></tr>
+                    <tr><td colspan={studentCollegeOptions.length ? 8 : 7} class="students-empty-row"><div class="students-empty-content"><span class="students-empty-icon"><GraduationCap size={22}/></span>{#if students.length}<strong>No student records found</strong><span>Try adjusting your search or filters.</span>{:else if portalDataLoaded}<strong>No students yet</strong><span>There are no student records in the system.</span>{:else if portalDataError}<strong>Students could not be loaded</strong><span>{portalDataError}</span>{:else}<strong>Loading students...</strong><span>Please wait.</span>{/if}</div></td></tr>
                   {/each}
                 </tbody>
               </table>
@@ -1590,7 +1634,7 @@
             {/if}
           {:else}
             <div class="approvals-toolbar">
-              <label class="search-field"><Search size={16}/><input bind:value={registrationSearch} placeholder="Search teacher name or email..." aria-label="Search teacher name or email"/></label>
+              <label class="search-field"><Search size={16}/><input id="registration-search" bind:value={registrationSearch} placeholder="Search teacher name or email..." aria-label="Search teacher name or email"/></label>
               <select bind:value={registrationCollegeFilter} aria-label="Filter by college"><option>All Colleges</option>{#each registrationCollegeOptions as college}<option value={college.value}>{college.label}</option>{/each}</select>
               <select bind:value={registrationStatusFilter} aria-label="Filter by registration status"><option>Pending</option><option>Approved</option><option>Rejected</option><option>All Statuses</option></select>
               {#if selectedPendingRegistrations.length}<span class="approval-selection-count" aria-live="polite">{selectedPendingRegistrations.length} selected</span>{/if}
@@ -1627,7 +1671,7 @@
 
       {:else if page === 'Audit Log' && isAdmin}
         <PageTitle icon={FileText} title="Audit Log" subtitle="Administrative actions recorded by the system."/>
-        <section class="panel table-panel"><div class="toolbar"><div class="search-field"><Search size={16}/><input id="page-search" bind:value={auditSearch} placeholder="Search action, target, or actor..."/></div><select bind:value={auditTypeFilter}><option>All actions</option>{#each [...new Set(audit.map(item => item.type))] as type}<option>{type.charAt(0) + type.slice(1).toLowerCase()}</option>{/each}</select><select bind:value={auditActorFilter}><option>All actors</option>{#each [...new Set(audit.map(item => item.actor))] as actor}<option>{actor}</option>{/each}</select><input class="date-input" type="date" bind:value={auditFrom} aria-label="Filter from date"/><input class="date-input" type="date" bind:value={auditTo} aria-label="Filter to date"/><button class="outline-btn" onclick={() => exportRecords('audit-log.csv', filteredAudit)}><Download size={14}/> Export CSV</button></div><div class="table-scroll"><table><thead><tr><th>EVENT TYPE</th><th>ACTION</th><th>EVENT DETAILS</th><th>TARGET</th><th><button class="sort-button" onclick={() => sortBy('time')}>TIMESTAMP ↕</button></th></tr></thead><tbody>{#each sortRecords(filteredAudit, sortKey, sortDirection) as a}<tr><td><span class="event-pill">{a.type}</span></td><td>{a.action}</td><td>{a.detail}</td><td>{a.target}</td><td>{a.time}</td></tr>{:else}<tr><td colspan="5" class="empty-table">No audit records match these filters.</td></tr>{/each}</tbody></table></div><div class="table-footer">Showing {filteredAudit.length} records</div></section>
+        <section class="panel table-panel"><div class="toolbar"><div class="search-field"><Search size={16}/><input id="page-search" bind:value={auditSearch} placeholder="Search action, target, or actor..."/></div><select bind:value={auditTypeFilter}><option>All actions</option>{#each [...new Set(audit.map(item => item.type))] as type}<option>{type.charAt(0) + type.slice(1).toLowerCase()}</option>{/each}</select><select bind:value={auditActorFilter}><option>All actors</option>{#each [...new Set(audit.map(item => item.actor))] as actor}<option>{actor}</option>{/each}</select><input class="date-input" type="date" bind:value={auditFrom} aria-label="Filter from date"/><input class="date-input" type="date" bind:value={auditTo} aria-label="Filter to date"/><button class="outline-btn" onclick={() => exportRecords('audit-log.csv', filteredAudit.map(record => ({ ...record, time: manilaDateTime(record.time) })))}><Download size={14}/> Export CSV</button></div><div class="table-scroll"><table><thead><tr><th>EVENT TYPE</th><th>ACTION</th><th>EVENT DETAILS</th><th>TARGET</th><th><button class="sort-button" onclick={() => sortBy('time')}>TIMESTAMP ↕</button></th></tr></thead><tbody>{#each sortRecords(filteredAudit, sortKey, sortDirection) as a}<tr><td><span class="event-pill">{a.type}</span></td><td>{a.action}</td><td>{a.detail}</td><td>{a.target}</td><td>{manilaDateTime(a.time)}</td></tr>{:else}<tr><td colspan="5" class="empty-table">No audit records match these filters.</td></tr>{/each}</tbody></table></div><div class="table-footer">Showing {filteredAudit.length} records</div></section>
 
       {:else if page === 'Attendance & RFID'}
         <PageTitle icon={ScanLine} title="Attendance" subtitle="Record and view student attendance." action="Take Attendance" onAction={() => document.getElementById('rfid-input')?.focus()}/>
@@ -1930,8 +1974,10 @@
 </div>
 {/if}
 
+<svelte:window onclick={closeStudentMenu} onkeydown={closeStudentMenu}/>
+
 {#if notice}<div class="toast"><CheckCircle2 size={17}/>{notice}</div>{/if}
-{#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={modalMode === 'teacher-form'} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if modalMode === 'college-activate'}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
+{#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={['teacher-form', 'student-form', 'student-import'].includes(modalMode)} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={studentSaving || collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if modalMode === 'college-activate'}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
   {#if modalMode === 'teacher-form'}
     <p>{modalRecord ? 'Update the teacher profile and access status.' : 'A secure password setup link will be sent to the teacher email.'}</p>
     <small class="teacher-form-required-note">{modalRecord && !staffIdOf(modalRecord) ? 'All fields are required except Staff ID, which is assigned on approval if left blank.' : 'All fields are required.'}</small>
@@ -1970,6 +2016,10 @@
         <button class="primary" type="submit" disabled={!teacherFormValid || teacherFormSubmitting}>{#if teacherFormSubmitting}<RefreshCw size={15}/>Saving...{:else}Save Teacher{/if}</button>
       </div>
     </form>
+  {:else if modalMode === 'student-form'}
+    <StudentForm record={modalRecord} {classes} saving={studentSaving} onSave={saveStudent} onClose={closeModal}/>
+  {:else if modalMode === 'student-import'}
+    <StudentImport saving={studentSaving} onImport={importStudents} onClose={closeModal}/>
   {:else if modalMode === 'college-activate'}
     <p class="activation-intro" id="college-activation-description">These entries are provisional. Confirm the official name and Guiuan Campus assignment before activation; these attestations are not independent verification.</p>
     <form class="activation-form" aria-busy={collegeActivationSubmitting} onsubmit={submitModalForm}>

@@ -2,6 +2,7 @@
   import Quick from './Quick.svelte';
   import Stat from './Stat.svelte';
   import { isEnrolled } from '../utils/enrollments.js';
+  import { manilaGreeting } from '../../shared/manila-time.js';
   import {
     ArrowRight, BookOpen, Calculator, CalendarDays, Check, CheckCircle2, ClipboardCheck,
     Clock3, FlaskConical, Laptop, Network, FileText, GraduationCap, Sparkles, Users,
@@ -104,7 +105,7 @@
 
 <section class="hero teacher-hero">
   <div class="teacher-hero-copy">
-    <h1>Good Afternoon, {userSettings.firstName}! <span aria-hidden="true">👋</span></h1>
+    <h1>{manilaGreeting()}, {userSettings.firstName}! <span aria-hidden="true">👋</span></h1>
     <p>Here's a quick overview of your classes today.</p>
   </div>
   <button class="hero-button" onclick={() => onNavigate('Classes & Sections')}>My Classes <ArrowRight size={15}/></button>

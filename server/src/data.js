@@ -13,6 +13,7 @@ import {
 import { asyncHandler, HttpError } from './errors.js';
 import { requireAuth, requireRole } from './auth.js';
 import { assertProfilePhoto } from './photo.js';
+import { createStudentRouter } from './students.js';
 import {
   collegeAssignmentFields,
   collegeSelectionFields,
@@ -149,6 +150,7 @@ export function createDataRouter(prisma, {
 } = {}) {
   const router = Router();
   router.use(requireAuth);
+  router.use('/students', createStudentRouter(prisma, { auditData }));
 
   async function emailDecision(req, teacher, status) {
     try {
@@ -263,7 +265,8 @@ export function createDataRouter(prisma, {
         course: item.course,
         year: item.yearLevel,
         schedule: item.schedule,
-        sectionNames: item.sections.map(section => section.name)
+        sectionNames: item.sections.map(section => section.name),
+        sectionOptions: item.sections.map(section => ({ id: section.id, name: section.name }))
       })),
       students: students.map(item => {
         const enrollments = item.enrollments.map(({ section }) => ({

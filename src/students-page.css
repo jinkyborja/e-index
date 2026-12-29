@@ -226,6 +226,12 @@
   padding: 0 20px 15px;
 }
 
+@media (min-width: 1101px) {
+  .students-filter-toolbar:not(:has([aria-label="Filter by college"])) {
+    grid-template-columns: minmax(210px, 1.6fr) repeat(2, minmax(140px, 1fr)) auto;
+  }
+}
+
 .students-filter-toolbar select,
 .students-advanced-filter select,
 .students-bulk-toolbar select,
@@ -854,5 +860,94 @@
   .students-pagination {
     width: 100%;
     justify-content: center;
+  }
+}
+
+/* Add, edit and import windows */
+.admin-modal .teacher-form-modal .teacher-form {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.teacher-form-modal .teacher-input-wrap:has(input:disabled) {
+  background: #f7f5f7;
+}
+
+.modal form .student-import-file {
+  color: #4d4051;
+  font-size: 11px;
+}
+
+.teacher-form-modal .student-sections {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 7px;
+  color: #4d4051;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.student-section-list {
+  display: grid;
+  max-height: 150px;
+  overflow-y: auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 12px;
+  padding: 8px 10px;
+  border: 1px solid #e6dfe7;
+  border-radius: 8px;
+}
+
+.modal form .student-section-option {
+  display: flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.modal form .student-section-option input {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  accent-color: #741745;
+}
+
+.student-import-help p,
+.student-import-ready {
+  margin: 0 0 6px;
+  color: #6f6876;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.student-import-ready {
+  margin: 0;
+  color: #237252;
+}
+
+.student-import-problems {
+  max-height: 190px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid #eccbd3;
+  border-radius: 8px;
+  color: #9d2b45;
+  background: #fff6f8;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.student-import-problems ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+@media (max-width: 460px) {
+  .student-section-list {
+    grid-template-columns: 1fr;
   }
 }

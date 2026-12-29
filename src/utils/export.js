@@ -3,9 +3,8 @@ function csvCell(value) {
   return `"${text.replaceAll('"', '""')}"`;
 }
 
-export function exportCsv(filename, records) {
-  if (!records.length) return false;
-  const columns = Object.keys(records[0]);
+export function exportCsv(filename, records, columns = Object.keys(records[0] || {})) {
+  if (!columns.length) return false;
   const content = [columns.map(csvCell).join(','), ...records.map(record => columns.map(column => csvCell(record[column])).join(','))].join('\r\n');
   const blob = new Blob(['\uFEFF', content], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
