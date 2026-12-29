@@ -146,6 +146,26 @@ test('an invalid database URL is explained without revealing its contents', () =
   }
 });
 
+test('startup names every invalid variable without revealing its value', () => {
+  const envFile = fileURLToPath(new URL('../src/env.js', import.meta.url));
+  const start = overrides => spawnSync(process.execPath, [envFile], {
+    env: { ...process.env, ...overrides }, encoding: 'utf8'
+  });
+  const { status, stderr } = start({
+    DATABASE_URL: 'mysql://hiddenvalue@db.example.test/d',
+    JWT_SECRET: 'hiddenvalue',
+    BREVO_SENDER_EMAIL: 'hiddenvalue',
+    FRONTEND_URL: 'hiddenvalue'
+  });
+  assert.notEqual(status, 0);
+  for (const name of ['DATABASE_URL', 'JWT_SECRET', 'BREVO_SENDER_EMAIL', 'FRONTEND_URL']) {
+    assert.match(stderr, new RegExp(`Error: Invalid server environment configuration.*${name}: `));
+  }
+  assert.doesNotMatch(stderr, /hiddenvalue/);
+  assert.equal(start({ BREVO_API_KEY: '', BREVO_SENDER_EMAIL: '', FRONTEND_URL: ' ' }).status, 0);
+  assert.match(start({ JWT_SECRET: '' }).stderr, /JWT_SECRET is missing/);
+});
+
 test('local loopback Vite origin is allowed in development', async () => {
   const app = createApp({ prisma: fakePrisma({}), production: false });
   const response = await request(app)

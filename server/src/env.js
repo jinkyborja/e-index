@@ -40,18 +40,36 @@ const envSchema = z.object({
   REMEMBER_SESSION_TTL_DAYS: z.coerce.number().int().positive().default(30)
 });
 
-const parsed = envSchema.safeParse(process.env);
-if (!parsed.success) {
-  const invalidNames = [...new Set(parsed.error.issues.map(issue => issue.path[0]).filter(Boolean))];
-  console.error(`Invalid environment variables: ${invalidNames.join(', ') || 'unknown'}`);
-  if (invalidNames.includes('DATABASE_URL')) console.error(`DATABASE_URL: ${databaseUrlProblem(process.env.DATABASE_URL)}.`);
-  throw new Error('Invalid server environment configuration.');
+const expectedFormats = {
+  NODE_ENV: 'must be development, test or production',
+  PORT: 'must be a number from 1 to 65535',
+  DB_CONNECT_TIMEOUT_MS: 'must be a number from 1000 to 120000',
+  JWT_SECRET: 'must be at least 32 characters',
+  BREVO_SENDER_EMAIL: 'must be a plain email address, without a name or quotes',
+  FRONTEND_URL: 'must be a full URL starting with https://',
+  SESSION_TTL_DAYS: 'must be a whole number above 0',
+  REMEMBER_SESSION_TTL_DAYS: 'must be a whole number above 0'
+};
+
+// Hosting dashboards often keep stray spaces and blank entries. Blank means
+// "not set", except for the origin lists, where it is reported as a mistake.
+const source = {};
+for (const name of Object.keys(envSchema.shape)) {
+  const value = process.env[name]?.trim();
+  if (value || (value === '' && ['CORS_ORIGINS', 'FRONTEND_ORIGINS'].includes(name))) source[name] = value;
 }
 
-const missingNames = missingRequiredEnvironment(parsed.data);
-if (missingNames.length) {
-  console.error(`Missing required environment variables: ${missingNames.join(', ')}`);
-  throw new Error('Required server environment configuration is missing.');
+// Problems name the variable and the expected format, never the value.
+const parsed = envSchema.safeParse(source);
+const invalidNames = parsed.success ? [] : [...new Set(parsed.error.issues.map(issue => String(issue.path[0])))];
+const problems = [
+  ...missingRequiredEnvironment(source).map(name => `${name} is missing`),
+  ...invalidNames.map(name => `${name}: ${name === 'DATABASE_URL'
+    ? databaseUrlProblem(source.DATABASE_URL)
+    : expectedFormats[name] ?? 'has an invalid value'}`)
+];
+if (problems.length) {
+  throw new Error(`Invalid server environment configuration. ${problems.join('; ')}.`);
 }
 
 const configuredOrigins = parsed.data.CORS_ORIGINS
@@ -69,5 +87,5 @@ export const env = {
 };
 
 if (env.allowedOrigins.length === 0) {
-  throw new Error('FRONTEND_ORIGINS must contain at least one origin');
+  throw new Error(`${parsed.data.CORS_ORIGINS === undefined ? 'FRONTEND_ORIGINS' : 'CORS_ORIGINS'} must contain at least one origin`);
 }
