@@ -8,6 +8,7 @@
   import PageTitle from './components/PageTitle.svelte';
   import AdminDashboard from './components/AdminDashboard.svelte';
   import TeacherDashboard from './components/TeacherDashboard.svelte';
+  import CollegeForm from './components/CollegeForm.svelte';
   import StudentForm from './components/StudentForm.svelte';
   import StudentImport from './components/StudentImport.svelte';
   import { get } from 'svelte/store';
@@ -109,6 +110,7 @@
   let collegeActivationSubmitting = false;
   let teacherFormSubmitting = false;
   let studentSaving = false;
+  let collegeSaving = false;
   let bulkRegistrationSubmitting = false;
   let confirmationSubmitting = false;
   let authSubmitting = false;
@@ -219,10 +221,10 @@
   $: studentYearOptions = [...new Set(students.map(student => student.year).filter(Boolean))].sort();
   $: activeStudentCount = students.filter(student => String(student.status).toLowerCase() === 'active').length;
   $: inactiveStudentCount = students.length - activeStudentCount;
-  $: registrationCollegeOptions = [...new Map(registrations.map(item => {
+  $: registrationCollegeOptions = [...new Map([...registrations.map(item => {
     const label = item.collegeName || item.department || '';
     return [item.collegeId || `legacy:${label}`, { value: item.collegeId || `legacy:${label}`, label }];
-  }).filter(([, option]) => option.label)).values()].sort((a, b) => a.label.localeCompare(b.label));
+  }), ...colleges.map(college => [college.id, { value: college.id, label: college.name }])].filter(([, option]) => option.label)).values()].sort((a, b) => a.label.localeCompare(b.label));
   $: filteredTeachers = teachers.filter(t => `${t.name} ${t.email} ${t.department} ${t.id}`.toLowerCase().includes(searchText.toLowerCase())
     && (teacherRoleFilter === 'All Roles' || t.role === teacherRoleFilter)
     && (teacherStatusFilter === 'All Statuses' || t.status === teacherStatusFilter));
@@ -771,7 +773,7 @@
     showModal = true;
   }
   function closeModal() {
-    if (studentSaving || collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
+    if (studentSaving || collegeSaving || collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
     resetModal();
   }
   function resetModal() {
@@ -792,6 +794,26 @@
     teacherFieldErrors = {};
     teacherFormSubmitting = false;
     showModal = true;
+  }
+  async function addCollege(body) {
+    collegeSaving = true;
+    let college;
+    try {
+      ({ college } = await apiRequest('/api/data/colleges', { method: 'POST', body }));
+    } catch (error) {
+      return requestErrorMessage(error);
+    } finally {
+      collegeSaving = false;
+    }
+    closeModal();
+    const message = `${college.code} added as Inactive.`;
+    try {
+      await refreshPortalData();
+      notify(message);
+    } catch (error) {
+      notify(`${message} The list could not refresh: ${error.message}`);
+    }
+    return '';
   }
   function openCollegeActivation(college) {
     collegeActivationNameConfirmed = false;
@@ -1880,7 +1902,10 @@
                     <span class="college-section-icon"><Building2 size={17}/></span>
                     <div><h3 id="college-choices-title">College Choices</h3><p>These provisional names and Guiuan Campus assignments are unverified. Activate only after confirming both.</p></div>
                   </div>
-                  <span class="college-choice-count">{colleges.length} choices</span>
+                  <div class="college-heading-actions">
+                    <span class="college-choice-count">{colleges.length} {colleges.length === 1 ? 'choice' : 'choices'}</span>
+                    <button class="primary college-action" type="button" onclick={() => openModal('Add College', null, 'college-form')}><Plus size={14}/>Add College</button>
+                  </div>
                 </div>
                 <div class="table-scroll college-table-scroll"><table class="college-table"><thead><tr><th scope="col">Code</th><th scope="col">College</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead><tbody>
                   {#each colleges as college}
@@ -1977,7 +2002,7 @@
 <svelte:window onclick={closeStudentMenu} onkeydown={closeStudentMenu}/>
 
 {#if notice}<div class="toast"><CheckCircle2 size={17}/>{notice}</div>{/if}
-{#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={['teacher-form', 'student-form', 'student-import'].includes(modalMode)} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={studentSaving || collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if modalMode === 'college-activate'}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
+{#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={['teacher-form', 'student-form', 'student-import', 'college-form'].includes(modalMode)} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={studentSaving || collegeSaving || collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if ['college-activate', 'college-form'].includes(modalMode)}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
   {#if modalMode === 'teacher-form'}
     <p>{modalRecord ? 'Update the teacher profile and access status.' : 'A secure password setup link will be sent to the teacher email.'}</p>
     <small class="teacher-form-required-note">{modalRecord && !staffIdOf(modalRecord) ? 'All fields are required except Staff ID, which is assigned on approval if left blank.' : 'All fields are required.'}</small>
@@ -2020,6 +2045,8 @@
     <StudentForm record={modalRecord} {classes} saving={studentSaving} onSave={saveStudent} onClose={closeModal}/>
   {:else if modalMode === 'student-import'}
     <StudentImport saving={studentSaving} onImport={importStudents} onClose={closeModal}/>
+  {:else if modalMode === 'college-form'}
+    <CollegeForm saving={collegeSaving} onSave={addCollege} onClose={closeModal}/>
   {:else if modalMode === 'college-activate'}
     <p class="activation-intro" id="college-activation-description">These entries are provisional. Confirm the official name and Guiuan Campus assignment before activation; these attestations are not independent verification.</p>
     <form class="activation-form" aria-busy={collegeActivationSubmitting} onsubmit={submitModalForm}>

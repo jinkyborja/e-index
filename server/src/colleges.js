@@ -1,10 +1,30 @@
 import { z } from 'zod';
+import { MAX_COLLEGE_CODE_LENGTH, MAX_COLLEGE_NAME_LENGTH } from '../../shared/limits.js';
 import { HttpError } from './errors.js';
 
 export const collegeSelectionFields = {
   collegeId: z.string().uuid('Select an active college.').optional(),
   department: z.string().min(1, 'Select an active college.').max(120).optional()
 };
+
+const collegeText = (label, limit, normalize) => z.string(`${label} is required.`)
+  .transform(value => normalize(value.trim().replace(/\s+/g, ' ')))
+  .pipe(z.string().min(1, `${label} is required.`).max(limit, `${label} must be ${limit} characters or fewer.`));
+
+export const newCollegeSchema = z.object({
+  code: collegeText('College code', MAX_COLLEGE_CODE_LENGTH, value => value.toUpperCase()),
+  name: collegeText('College name', MAX_COLLEGE_NAME_LENGTH, value => value)
+});
+
+// Compared here because a case-insensitive database match treats _ and % as wildcards.
+export async function assertCollegeAvailable(tx, { code, name }) {
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const colleges = await tx.college.findMany();
+  const byCode = colleges.find(college => same(college.code, code));
+  if (byCode) throw new HttpError(409, 'COLLEGE_CODE_IN_USE', `The college code ${byCode.code} is already used by ${byCode.name}.`);
+  const byName = colleges.find(college => same(college.name, name));
+  if (byName) throw new HttpError(409, 'COLLEGE_NAME_IN_USE', `A college named ${byName.name} already exists.`);
+}
 
 function invalidCollege() {
   return new HttpError(400, 'INVALID_COLLEGE', 'Select an active college from the list.');

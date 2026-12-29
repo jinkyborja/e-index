@@ -79,7 +79,7 @@ For production, configure the same DB and Brevo variables in the hosting provide
 - Teacher: `/teacher/dashboard`, `/teacher/attendance`, `/teacher/students`, `/teacher/classes`, `/teacher/reports`, `/teacher/settings`
 - Authentication: `/api/auth/colleges`, `/api/auth/register`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`, `/api/auth/forgot-password`, `/api/auth/reset-password`
 - Portal data: `/api/data`
-- College administration: `POST /api/data/colleges/:id/activate` requires explicit name/campus confirmations and a nonempty reference; `POST /api/data/colleges/:id/deactivate` preserves existing user assignments. Both actions are administrator-only and audited.
+- College administration: `POST /api/data/colleges` adds an inactive college (code up to 8 characters, name up to 120, both unique ignoring letter case); `POST /api/data/colleges/:id/activate` requires explicit name/campus confirmations and a nonempty reference; `POST /api/data/colleges/:id/deactivate` preserves existing user assignments. All three actions are administrator-only and audited.
 - Student administration: `POST /api/data/students`, `PATCH /api/data/students/:id`, and `POST /api/data/students/import` (up to 500 new students; all rows are saved or none). All are administrator-only and audited.
 
 ## Verification

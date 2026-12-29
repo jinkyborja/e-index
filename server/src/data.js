@@ -15,9 +15,11 @@ import { requireAuth, requireRole } from './auth.js';
 import { assertProfilePhoto } from './photo.js';
 import { createStudentRouter } from './students.js';
 import {
+  assertCollegeAvailable,
   collegeAssignmentFields,
   collegeSelectionFields,
   departmentValue,
+  newCollegeSchema,
   resolveCollegeSelection
 } from './colleges.js';
 
@@ -401,6 +403,20 @@ export function createDataRouter(prisma, {
         photo: updated.photo
       }
     });
+  }));
+
+  router.post('/colleges', requireRole('ADMIN'), asyncHandler(async (req, res) => {
+    const input = newCollegeSchema.parse(req.body);
+    const college = await prisma.$transaction(async tx => {
+      await assertCollegeAvailable(tx, input);
+      const created = await tx.college.create({ data: { ...input, isActive: false } });
+      await tx.auditLog.create({
+        data: auditData(req.user, 'COLLEGE_CREATED', `Added ${created.code} as inactive`, created.name)
+      });
+      return created;
+    });
+
+    res.status(201).json({ college });
   }));
 
   router.post('/colleges/:id/activate', requireRole('ADMIN'), asyncHandler(async (req, res) => {
