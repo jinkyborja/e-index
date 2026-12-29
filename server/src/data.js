@@ -12,6 +12,7 @@ import {
 } from './brevo.js';
 import { asyncHandler, HttpError } from './errors.js';
 import { requireAuth, requireRole } from './auth.js';
+import { assertProfilePhoto } from './photo.js';
 import {
   collegeAssignmentFields,
   collegeSelectionFields,
@@ -29,7 +30,7 @@ const profileSchema = z.object({
   fullName: z.string().trim().min(1).max(120),
   email: z.string().trim().email().max(MAX_EMAIL_LENGTH, `Email must be ${MAX_EMAIL_LENGTH} characters or fewer.`).transform(value => value.toLowerCase()),
   ...collegeSelectionFields,
-  photo: z.string().max(4_000_000).optional()
+  photo: z.string().optional()
 });
 
 const preferencesSchema = z.object({
@@ -359,6 +360,8 @@ export function createDataRouter(prisma, {
 
   router.patch('/profile', asyncHandler(async (req, res) => {
     const input = profileSchema.parse(req.body);
+    // The form resends the saved photo, so only a changed photo is checked.
+    if (input.photo !== undefined && input.photo !== req.user.photo) assertProfilePhoto(input.photo);
     const data = {
       fullName: input.fullName,
       email: input.email,

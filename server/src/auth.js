@@ -324,6 +324,7 @@ export function createAuthRouter(prisma, {
         data: { passwordHash }
       });
       await tx.session.deleteMany({ where: { userId: resetToken.user.id } });
+      if (req.sessionId) await tx.session.deleteMany({ where: { id: req.sessionId } });
       await tx.auditLog.create({
         data: {
           type: 'PASSWORD_RESET',
@@ -335,6 +336,7 @@ export function createAuthRouter(prisma, {
       });
     });
 
+    clearSessionCookie(res, production);
     res.json({ message: 'Your password has been reset. You can now sign in.' });
   }));
 

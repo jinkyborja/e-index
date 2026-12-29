@@ -10,12 +10,13 @@
   import TeacherDashboard from './components/TeacherDashboard.svelte';
   import { get } from 'svelte/store';
   import { appData, setAppData, clearAppData } from './stores/appData.js';
-  import { apiRequest } from './utils/api.js';
+  import { apiRequest, onSessionExpired } from './utils/api.js';
   import { navigate, routeLocation, watchHistory } from './utils/router.js';
   import { dashboardPath, pathForPage, resolvePortalRoute } from './utils/routes.js';
   import { exportCsv } from './utils/export.js';
   import { manilaDate, manilaTime } from '../shared/manila-time.js';
   import { MAX_CONFIRMATION_REFERENCE_LENGTH, MAX_EMAIL_LENGTH, MAX_REMARKS_LENGTH } from '../shared/limits.js';
+  import { MAX_PHOTO_BYTES, PHOTO_SIZE_MESSAGE, PHOTO_TYPES, PHOTO_TYPE_MESSAGE } from '../shared/profile-photo.js';
   import { attendanceShares, countAttendance, donutStyle } from './utils/attendance-shares.js';
   import { enrollmentsOf, isEnrolled } from './utils/enrollments.js';
   import {
@@ -106,6 +107,8 @@
   let collegeActivationSubmitting = false;
   let teacherFormSubmitting = false;
   let bulkRegistrationSubmitting = false;
+  let confirmationSubmitting = false;
+  let authSubmitting = false;
   let registrationDecisionSubmitting = false;
   let teacherFieldErrors = {};
   let teacherFormValid = false;
@@ -149,6 +152,9 @@
 
   onMount(() => {
     const stopHistory = watchHistory();
+    onSessionExpired(closeExpiredPortal);
+    const checkWhenVisible = () => { if (!document.hidden) checkSession(); };
+    document.addEventListener('visibilitychange', checkWhenVisible);
     let unsubscribe = () => {};
     let cancelled = false;
     const initialize = async () => {
@@ -179,6 +185,7 @@
       cancelled = true;
       unsubscribe();
       stopHistory();
+      document.removeEventListener('visibilitychange', checkWhenVisible);
     };
   });
 
@@ -314,6 +321,9 @@
     currentPage = 1;
     sortKey = '';
     sortDirection = 1;
+    selectedRows = [];
+    selectedStudentIds = [];
+    selectedRegistrationIds = [];
     if (label === 'Settings') {
       selectedTab = 'Profile';
       loadSettingsDraft();
@@ -354,6 +364,7 @@
       if (user) {
         authUser.set(null);
         clearAppData();
+        signOut().catch(() => notify('You could not be signed out. Check your connection and reload this page.'));
       }
       resetToken = new URLSearchParams(window.location.search).get('token') || '';
       resetPasswordMode = true;
@@ -395,6 +406,7 @@
     portal = user.role;
     teacherAuthenticated = user.role === 'teacher';
     selectPage(route.page);
+    checkSession();
   }
   function focusPageSearch() {
     const searchField = document.getElementById('page-search');
@@ -418,8 +430,17 @@
   function setAuthMode(value) {
     applyAuthMode(value);
   }
-  async function submitForgotPassword(event) {
+  async function submitAuthForm(event, submit) {
     event.preventDefault();
+    if (authSubmitting) return;
+    authSubmitting = true;
+    try {
+      await submit();
+    } finally {
+      authSubmitting = false;
+    }
+  }
+  async function submitForgotPassword() {
     authError = '';
     try {
       const result = await requestPasswordReset(forgotEmail.trim().toLowerCase());
@@ -428,8 +449,7 @@
       authError = error.message;
     }
   }
-  async function submitResetPassword(event) {
-    event.preventDefault();
+  async function submitResetPassword() {
     authError = '';
     if (resetPasswordValue !== resetPasswordConfirm) {
       authError = 'The passwords do not match.';
@@ -455,16 +475,31 @@
       return;
     }
     await loadCollegeChoices();
+    showSignIn();
+    notify('You have been logged out.');
+  }
+  function showSignIn() {
     clearAppData();
     portal = 'auth';
     teacherAuthenticated = false;
     rememberMe = false;
     setAuthMode('login');
     navigate('/login', { replace: true });
-    notify('You have been logged out.');
   }
-  async function handleTeacherAuth(event) {
-    event.preventDefault();
+  function closeExpiredPortal() {
+    if (!get(authUser)) return false;
+    authUser.set(null);
+    resetModal();
+    notificationOpen = false;
+    showSignIn();
+    notify('Your session has expired. Sign in again.');
+    return true;
+  }
+  // Pages show data that is already loaded, so moving between them must ask the server.
+  function checkSession() {
+    if (get(authUser)) apiRequest('/api/auth/me').catch(() => {});
+  }
+  async function handleTeacherAuth() {
     authInitError = '';
     if (authMode === 'signup') {
       if (signupPassword !== signupPasswordConfirm) {
@@ -706,7 +741,10 @@
     showModal = true;
   }
   function closeModal() {
-    if (collegeActivationSubmitting || teacherFormSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
+    if (collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
+    resetModal();
+  }
+  function resetModal() {
     showModal = false;
     modalRecord = null;
     confirmation = null;
@@ -821,7 +859,7 @@
     notify('This form is not available.');
   }
   async function runConfirmation() {
-    if (!confirmation || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
+    if (!confirmation || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting) return;
     const { type, record } = confirmation;
     if (type === 'bulk-registration-approve') {
       const approvedIds = [];
@@ -859,42 +897,6 @@
       } finally {
         bulkRegistrationSubmitting = false;
       }
-    } else if (type === 'delete-teacher' || type === 'teacher-status') {
-      const active = type === 'teacher-status' && record.status !== 'Approved';
-      const saved = await mutatePortalData(
-        `/api/data/teachers/${encodeURIComponent(record.accountId || record.id)}/status`,
-        { method: 'PATCH', body: { status: active ? 'APPROVED' : 'INACTIVE' } },
-        type === 'delete-teacher' ? 'Teacher account deactivated; its records were retained.' : result => `Teacher account ${active ? 'activated' : 'deactivated'}.${approvalEmailMessage(result)}`
-      );
-      if (saved) {
-        if (type === 'delete-teacher') selectedRows = selectedRows.filter(id => id !== record.id);
-        closeModal();
-      }
-    } else if (type === 'attendance-status') {
-      if (await saveAttendanceStatus(record, formValues.status)) closeModal();
-    } else if (type === 'attendance-remark') {
-      if (await saveAttendanceRemark(record, formValues.remarks)) closeModal();
-    } else if (type === 'bulk-delete' || type === 'bulk-activate' || type === 'bulk-deactivate') {
-      const identifiers = teachers.filter(item => record.includes(item.id)).map(item => item.accountId || item.id);
-      const status = type === 'bulk-activate' ? 'APPROVED' : 'INACTIVE';
-      const saved = await mutatePortalData('/api/data/teacher-bulk-status', {
-        method: 'PATCH',
-        body: { identifiers, status }
-      }, result => `${record.length} selected account(s) updated.${result?.emailsFailed ? ` The approval email could not be submitted for ${result.emailsFailed} teacher(s).` : ''}`);
-      if (saved) {
-        selectedRows = selectedRows.filter(id => !record.includes(id));
-        closeModal();
-      }
-    } else if (type === 'college-deactivate') {
-      const saved = await mutatePortalData(
-        `/api/data/colleges/${encodeURIComponent(record.id)}/deactivate`,
-        { method: 'POST' },
-        `${record.name} deactivated. Existing teacher assignments were retained.`
-      );
-      if (saved) {
-        await loadCollegeChoices();
-        closeModal();
-      }
     } else if (type === 'registration-approve' || type === 'registration-reject') {
       const status = type === 'registration-approve' ? 'APPROVED' : 'REJECTED';
       registrationDecisionSubmitting = true;
@@ -924,7 +926,50 @@
       } finally {
         registrationDecisionSubmitting = false;
       }
+    } else {
+      let saved = false;
+      confirmationSubmitting = true;
+      try {
+        saved = await saveConfirmation(type, record);
+      } finally {
+        confirmationSubmitting = false;
+      }
+      if (saved) closeModal();
     }
+  }
+  async function saveConfirmation(type, record) {
+    if (type === 'delete-teacher' || type === 'teacher-status') {
+      const active = type === 'teacher-status' && record.status !== 'Approved';
+      const saved = await mutatePortalData(
+        `/api/data/teachers/${encodeURIComponent(record.accountId || record.id)}/status`,
+        { method: 'PATCH', body: { status: active ? 'APPROVED' : 'INACTIVE' } },
+        type === 'delete-teacher' ? 'Teacher account deactivated; its records were retained.' : result => `Teacher account ${active ? 'activated' : 'deactivated'}.${approvalEmailMessage(result)}`
+      );
+      if (saved && type === 'delete-teacher') selectedRows = selectedRows.filter(id => id !== record.id);
+      return saved;
+    } else if (type === 'attendance-status') {
+      return saveAttendanceStatus(record, formValues.status);
+    } else if (type === 'attendance-remark') {
+      return saveAttendanceRemark(record, formValues.remarks);
+    } else if (type === 'bulk-delete' || type === 'bulk-activate' || type === 'bulk-deactivate') {
+      const identifiers = teachers.filter(item => record.includes(item.id)).map(item => item.accountId || item.id);
+      const status = type === 'bulk-activate' ? 'APPROVED' : 'INACTIVE';
+      const saved = await mutatePortalData('/api/data/teacher-bulk-status', {
+        method: 'PATCH',
+        body: { identifiers, status }
+      }, result => `${record.length} selected account(s) updated.${result?.emailsFailed ? ` The approval email could not be submitted for ${result.emailsFailed} teacher(s).` : ''}`);
+      if (saved) selectedRows = selectedRows.filter(id => !record.includes(id));
+      return saved;
+    } else if (type === 'college-deactivate') {
+      const saved = await mutatePortalData(
+        `/api/data/colleges/${encodeURIComponent(record.id)}/deactivate`,
+        { method: 'POST' },
+        `${record.name} deactivated. Existing teacher assignments were retained.`
+      );
+      if (saved) await loadCollegeChoices();
+      return saved;
+    }
+    return false;
   }
   function toggleRegistrationSelection(id) {
     selectedRegistrationIds = selectedRegistrationIds.includes(id)
@@ -1061,12 +1106,13 @@
   function handlePhotoChange(event) {
     const file = event.currentTarget.files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      notify('Choose an image file for your profile photo.');
+    event.currentTarget.value = '';
+    if (!PHOTO_TYPES.includes(file.type)) {
+      notify(PHOTO_TYPE_MESSAGE);
       return;
     }
-    if (file.size > 2_500_000) {
-      notify('Choose an image smaller than 2.5 MB.');
+    if (file.size > MAX_PHOTO_BYTES) {
+      notify(PHOTO_SIZE_MESSAGE);
       return;
     }
     const reader = new FileReader();
@@ -1191,16 +1237,16 @@
           {/if}
 
           {#if forgotPasswordMode}
-            <form class="auth-form" onsubmit={submitForgotPassword}>
+            <form class="auth-form" onsubmit={event => submitAuthForm(event, submitForgotPassword)}>
               <label>School email
                 <span class="auth-input-wrap"><Mail size={16}/><input type="email" autocomplete="email" bind:value={forgotEmail} placeholder="you@school.edu.ph" required/></span>
               </label>
               {#if authError}{#key authError}<p class="auth-error" role="alert">{authError}</p>{/key}{/if}
-              <button class="auth-submit" type="submit">Send reset link <ArrowRight size={17}/></button>
+              <button class="auth-submit" type="submit" disabled={authSubmitting}>Send reset link <ArrowRight size={17}/></button>
               <button class="auth-text-button" type="button" onclick={() => { forgotPasswordMode = false; authError = ''; }}>Back to sign in</button>
             </form>
           {:else if resetPasswordMode}
-            <form class="auth-form" onsubmit={submitResetPassword}>
+            <form class="auth-form" onsubmit={event => submitAuthForm(event, submitResetPassword)}>
               <label>New password
                 <span class:password-visible={showPassword} class="auth-input-wrap"><Lock size={16}/><input type={showPassword ? 'text' : 'password'} autocomplete="new-password" minlength="8" bind:value={resetPasswordValue} required/><button class="auth-password-toggle" type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} onclick={() => showPassword = !showPassword}>{#if showPassword}<EyeOff size={16}/>{:else}<Eye size={16}/>{/if}</button></span>
               </label>
@@ -1209,11 +1255,11 @@
               </label>
               {#if !resetToken}<p class="auth-error" role="alert">This password reset link is invalid or has expired.</p>{/if}
               {#if authError}{#key authError}<p class="auth-error" role="alert">{authError}</p>{/key}{/if}
-              <button class="auth-submit" type="submit" disabled={!resetToken}>Save new password <ArrowRight size={17}/></button>
+              <button class="auth-submit" type="submit" disabled={!resetToken || authSubmitting}>Save new password <ArrowRight size={17}/></button>
               <button class="auth-text-button" type="button" onclick={() => { resetPasswordMode = false; navigate('/login', { replace: true }); }}>Back to sign in</button>
             </form>
           {:else}
-            <form class="auth-form" onsubmit={handleTeacherAuth}>
+            <form class="auth-form" onsubmit={event => submitAuthForm(event, handleTeacherAuth)}>
               {#if authMode === 'signup'}
                 <label>Full Name
                   <span class="auth-input-wrap"><UserRound size={16}/><input autocomplete="name" name="name" maxlength="120" placeholder="Enter your full name" bind:value={signupName} required/></span>
@@ -1249,7 +1295,7 @@
               {/if}
               {#if authError}{#key authError}<p class="auth-error" role="alert">{authError}</p>{/key}{/if}
               {#if authInitError}<p class="auth-error" role="alert">{authInitError}</p>{/if}
-              <button class="auth-submit" type="submit" disabled={!authReady || (authMode === 'signup' && (collegeChoicesLoading || activeCollegeChoices.length === 0 || !signupCollegeId))}>{authMode === 'login' ? 'Sign in to your account' : 'Submit Request'} <ArrowRight size={17}/></button>
+              <button class="auth-submit" type="submit" disabled={!authReady || authSubmitting || (authMode === 'signup' && (collegeChoicesLoading || activeCollegeChoices.length === 0 || !signupCollegeId))}>{authMode === 'login' ? 'Sign in to your account' : 'Submit Request'} <ArrowRight size={17}/></button>
             </form>
           {/if}
         </div>
@@ -1647,7 +1693,7 @@
                     <div><span class="teacher-profile-detail-icon"><GraduationCap size={16}/></span><span><small>Role</small><strong>{isAdmin ? 'System Admin' : 'Teacher'}</strong></span></div>
                   </div>
                   <button class="soft-btn teacher-change-photo" type="button" onclick={chooseProfilePhoto}><Camera size={15}/>Change Photo</button>
-                  <input bind:this={profilePhotoInput} class="teacher-profile-photo-input" type="file" accept="image/*" aria-label="Choose profile photo" onchange={handlePhotoChange}/>
+                  <input bind:this={profilePhotoInput} class="teacher-profile-photo-input" type="file" accept={PHOTO_TYPES.join(',')} aria-label="Choose profile photo" onchange={handlePhotoChange}/>
                 </aside>
                 <form bind:this={teacherProfileForm} class="profile-form teacher-profile-form" onsubmit={saveProfile}>
                   <div class="teacher-profile-form-heading">
@@ -1898,7 +1944,7 @@
 {/if}
 
 {#if notice}<div class="toast"><CheckCircle2 size={17}/>{notice}</div>{/if}
-{#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && !collegeActivationSubmitting && !teacherFormSubmitting && !bulkRegistrationSubmitting && !registrationDecisionSubmitting && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={modalMode === 'teacher-form'} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={collegeActivationSubmitting || teacherFormSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if modalMode === 'college-activate'}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
+{#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={modalMode === 'teacher-form'} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={collegeActivationSubmitting || teacherFormSubmitting || confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if modalMode === 'college-activate'}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
   {#if modalMode === 'teacher-form'}
     <p>{modalRecord ? 'Update the teacher profile and access status.' : 'A secure password setup link will be sent to the teacher email.'}</p>
     <small class="teacher-form-required-note">{modalRecord && !staffIdOf(modalRecord) ? 'All fields are required except Staff ID, which is assigned on approval if left blank.' : 'All fields are required.'}</small>
@@ -1959,7 +2005,7 @@
         </button>
       </div>
     </form>
-  {:else if modalMode === 'confirm'}<p>{formValues.detail}</p><div class="modal-actions"><button class="outline-btn" disabled={bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}>Cancel</button><button class="primary danger-action" disabled={bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={runConfirmation}>{#if bulkRegistrationSubmitting}<RefreshCw size={15}/>Approving...{:else if registrationDecisionSubmitting}<RefreshCw size={15}/>Saving...{:else}Confirm{/if}</button></div>
+  {:else if modalMode === 'confirm'}<p>{formValues.detail}</p><div class="modal-actions"><button class="outline-btn" disabled={confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}>Cancel</button><button class="primary danger-action" disabled={confirmationSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={runConfirmation}>{#if bulkRegistrationSubmitting}<RefreshCw size={15}/>Approving...{:else if registrationDecisionSubmitting || confirmationSubmitting}<RefreshCw size={15}/>Saving...{:else}Confirm{/if}</button></div>
   {:else if modalMode === 'teacher-view'}<div class="record-details"><p><strong>Staff ID</strong><span>{staffIdOf(modalRecord) || 'Not assigned'}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>Role / Status</strong><span>{modalRecord.role} · {modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button><button class="primary" onclick={() => openTeacherForm(modalRecord)}>Edit Teacher</button></div>
   {:else if modalMode === 'student-view'}<div class="record-details"><p><strong>Student ID</strong><span>{modalRecord.id}</span></p><p><strong>Program / Year</strong><span>{modalRecord.program} · {modalRecord.year}</span></p><p><strong>Enrollment</strong><span>{modalRecord.status}</span></p><p><strong>Class / Section</strong><span>{enrollmentsOf(modalRecord).map(item => `${item.className} · ${item.section}`).join(', ') || '—'}</span></p><p><strong>RFID</strong><span>{modalRecord.rfid || 'Not assigned'}</span></p><strong>Academic records</strong>{#each grades.filter(item => item.studentId === modalRecord.id) as grade}<p><span>{grade.period} · {grade.className}</span><span>{Math.round((grade.quizzes + grade.examinations + grade.activities + grade.assessments) / 4)}% average</span></p>{:else}<p>No academic records available.</p>{/each}<strong>Recent attendance</strong>{#each attendance.filter(item => item.id === modalRecord.id).slice(0, 5) as item}<p><span>{item.date}</span><span>{item.status} · {item.time}</span></p>{:else}<p>No attendance history.</p>{/each}</div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>
   {:else if modalMode === 'registration-view'}<div class="record-details"><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Submitted</strong><span>{modalRecord.submitted || '—'}</span></p><p><strong>Status</strong><span>{modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button>{#if modalRecord.status === 'Pending'}<button class="outline-btn" onclick={() => startRegistrationDecision(modalRecord, false)}>Reject</button><button class="primary" onclick={() => startRegistrationDecision(modalRecord, true)}>Approve</button>{/if}</div>

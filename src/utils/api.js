@@ -8,6 +8,14 @@ export class ApiError extends Error {
   }
 }
 
+const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Sign in again.';
+let sessionExpiredHandler = () => false;
+
+// The handler returns true when it closed an open portal.
+export function onSessionExpired(handler) {
+  sessionExpiredHandler = handler;
+}
+
 export async function apiRequest(path, { method = 'GET', body } = {}) {
   let response;
   try {
@@ -24,8 +32,9 @@ export async function apiRequest(path, { method = 'GET', body } = {}) {
   const isJson = response.headers.get('content-type')?.includes('application/json');
   const payload = isJson ? await response.json() : null;
   if (!response.ok) {
+    const expired = payload?.error?.code === 'UNAUTHENTICATED' && sessionExpiredHandler();
     throw new ApiError(
-      payload?.error?.message || 'The request could not be completed.',
+      (expired && SESSION_EXPIRED_MESSAGE) || payload?.error?.message || 'The request could not be completed.',
       payload?.error?.code || 'API_ERROR',
       response.status,
       payload?.error?.details || null
