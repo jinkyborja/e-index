@@ -4,7 +4,7 @@ import bcrypt from 'bcryptjs';
 import request from 'supertest';
 import { TEACHER_COLLEGES } from '../../shared/teacher-colleges.js';
 
-process.env.DATABASE_URL ||= 'mysql://test:test@localhost:3306/eindex_test';
+process.env.DATABASE_URL ||= 'postgresql://test:test@localhost:5432/eindex_test';
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET ||= 'test-only-jwt-secret-with-at-least-32-characters';
 

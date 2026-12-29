@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
 import request from 'supertest';
 
-process.env.DATABASE_URL ||= 'mysql://test:test@localhost:3306/eindex_test';
+process.env.DATABASE_URL ||= 'postgresql://test:test@localhost:5432/eindex_test';
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET ||= 'test-only-jwt-secret-with-at-least-32-characters';
 
 const { createApp, databaseFailureReason } = await import('../src/app.js');
 const { missingRequiredEnvironment } = await import('../src/env.js');
+const { buildDatasourceUrl } = await import('../src/datasource-url.js');
 const passwordHash = await bcrypt.hash('Teacher123!', 4);
 
 function fakePrisma(account) {
@@ -63,7 +64,7 @@ test('health endpoint is available without a database session', async () => {
 
 test('health endpoint returns a safe database failure response and logs sanitized details', async () => {
   const failure = Object.assign(
-    new Error('Can’t reach database server at `private.aiven.example:19115` using mysql://dbuser:dbpassword@private.aiven.example/defaultdb'),
+    new Error('Can’t reach database server at `private.pooler.example:5432` using postgresql://dbuser:dbpassword@private.pooler.example/postgres'),
     { code: 'P1001' }
   );
   const logs = [];
@@ -79,7 +80,7 @@ test('health endpoint returns a safe database failure response and logs sanitize
     assert.equal(databaseFailureReason(failure), 'connection_refused');
     assert.equal(logs.length, 1);
     assert.match(logs[0], /P1001/);
-    assert.doesNotMatch(logs[0], /private\.aiven\.example|dbpassword|dbuser|mysql:\/\//);
+    assert.doesNotMatch(logs[0], /private\.pooler\.example|dbpassword|dbuser|postgresql:\/\//);
   } finally {
     console.error = originalError;
   }
@@ -98,8 +99,38 @@ test('startup validation reports only missing environment variable names', () =>
     'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME', 'JWT_SECRET'
   ]);
   assert.deepEqual(missingRequiredEnvironment({
-    DATABASE_URL: 'mysql://dbuser:dbpassword@db.example.test/eindex'
+    DATABASE_URL: 'postgresql://dbuser:dbpassword@db.example.test/eindex'
   }), ['JWT_SECRET']);
+});
+
+test('database URL keeps the pooler login and requires TLS for remote hosts', () => {
+  const url = new URL(buildDatasourceUrl({
+    DATABASE_URL: 'postgresql://postgres.ref:p%40ss@pooler.example.test:5432/postgres',
+    DB_CONNECT_TIMEOUT_MS: 10000
+  }));
+  assert.equal(url.username, 'postgres.ref');
+  assert.equal(url.password, 'p%40ss');
+  assert.equal(url.port, '5432');
+  assert.equal(url.searchParams.get('sslmode'), 'require');
+  assert.equal(url.searchParams.get('connection_limit'), '5');
+  assert.equal(url.searchParams.get('connect_timeout'), '10');
+});
+
+test('database URL respects explicit settings and builds PostgreSQL URLs from DB_ values', () => {
+  const explicit = new URL(buildDatasourceUrl({
+    DATABASE_URL: 'postgresql://u:p@db.example.test/eindex?sslmode=disable&connection_limit=2',
+    DB_CONNECT_TIMEOUT_MS: 10000
+  }));
+  assert.equal(explicit.searchParams.get('sslmode'), 'disable');
+  assert.equal(explicit.searchParams.get('connection_limit'), '2');
+
+  const split = new URL(buildDatasourceUrl({
+    DB_HOST: 'localhost', DB_PORT: 5432, DB_USER: 'u', DB_PASSWORD: 'p@ss', DB_NAME: 'eindex',
+    DB_SSL: true, DB_SSL_REJECT_UNAUTHORIZED: true, DB_CONNECT_TIMEOUT_MS: 10000
+  }));
+  assert.equal(split.protocol, 'postgresql:');
+  assert.equal(split.password, 'p%40ss');
+  assert.equal(split.searchParams.get('sslaccept'), 'strict');
 });
 
 test('local loopback Vite origin is allowed in development', async () => {

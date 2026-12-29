@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-  provider = "mysql"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -43,31 +43,31 @@ model College {
 }
 
 model User {
-  id                     String                  @id @default(uuid())
-  email                  String                  @unique
-  passwordHash           String
-  fullName               String
-  role                   Role
-  status                 AccountStatus           @default(PENDING)
-  department             String                  @default("")
-  collegeId              String?                 @db.VarChar(191)
-  organizationUnit       String?                 @db.VarChar(191)
-  college                College?                @relation(fields: [collegeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  staffId                String?                 @unique
-  registeredAt           DateTime                @default(now())
-  lastLoginAt            DateTime?
-  photo                  String                  @default("") @db.MediumText
+  id                      String               @id @default(uuid()) @db.VarChar(191)
+  email                   String               @unique @db.VarChar(191)
+  passwordHash            String               @db.VarChar(191)
+  fullName                String               @db.VarChar(191)
+  role                    Role
+  status                  AccountStatus        @default(PENDING)
+  department              String               @default("") @db.VarChar(191)
+  collegeId               String?              @db.VarChar(191)
+  organizationUnit        String?              @db.VarChar(191)
+  college                 College?             @relation(fields: [collegeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  staffId                 String?              @unique @db.VarChar(191)
+  registeredAt            DateTime             @default(now())
+  lastLoginAt             DateTime?
+  photo                   String               @default("") @db.Text
   notificationPreferences Json
-  appearance             String                  @default("Light")
-  registration           TeacherRegistration?
-  classAssignments       TeacherClass[]
-  attendanceRecords      Attendance[]
-  notifications          Notification[]
-  auditEntries           AuditLog[]              @relation("AuditActor")
-  sessions               Session[]
-  passwordResetTokens    PasswordResetToken[]
-  createdAt              DateTime                @default(now())
-  updatedAt              DateTime                @updatedAt
+  appearance              String               @default("Light") @db.VarChar(191)
+  registration            TeacherRegistration?
+  classAssignments        TeacherClass[]
+  attendanceRecords       Attendance[]
+  notifications           Notification[]
+  auditEntries            AuditLog[]           @relation("AuditActor")
+  sessions                Session[]
+  passwordResetTokens     PasswordResetToken[]
+  createdAt               DateTime             @default(now())
+  updatedAt               DateTime             @updatedAt
 
   @@index([role, status])
   @@index([collegeId])
@@ -75,8 +75,8 @@ model User {
 }
 
 model TeacherRegistration {
-  id          String             @id @default(uuid())
-  userId      String             @unique
+  id          String             @id @default(uuid()) @db.VarChar(191)
+  userId      String             @unique @db.VarChar(191)
   status      RegistrationStatus @default(PENDING)
   submittedAt DateTime           @default(now())
   decidedAt   DateTime?
@@ -87,43 +87,43 @@ model TeacherRegistration {
 }
 
 model Student {
-  id           String              @id
-  name         String
-  program      String
-  yearLevel    String
-  status       String              @default("Active")
-  rfid         String?             @unique
-  enrollments  StudentEnrollment[]
-  attendance   Attendance[]
-  grades       Grade[]
-  createdAt    DateTime            @default(now())
-  updatedAt    DateTime            @updatedAt
+  id          String              @id @db.VarChar(191)
+  name        String              @db.VarChar(191)
+  program     String              @db.VarChar(191)
+  yearLevel   String              @db.VarChar(191)
+  status      String              @default("Active") @db.VarChar(191)
+  rfid        String?             @unique @db.VarChar(191)
+  enrollments StudentEnrollment[]
+  attendance  Attendance[]
+  grades      Grade[]
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
 
   @@map("eindex_students")
 }
 
 model AcademicClass {
-  id             String          @id @default(uuid())
-  name           String          @unique
-  course         String
-  yearLevel      String
-  schedule       String
-  sections       ClassSection[]
-  teachers       TeacherClass[]
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id        String         @id @default(uuid()) @db.VarChar(191)
+  name      String         @unique @db.VarChar(191)
+  course    String         @db.VarChar(191)
+  yearLevel String         @db.VarChar(191)
+  schedule  String         @db.VarChar(191)
+  sections  ClassSection[]
+  teachers  TeacherClass[]
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
 
   @@map("eindex_classes")
 }
 
 model ClassSection {
-  id          String              @id @default(uuid())
-  classId     String
-  name        String
-  academicClass AcademicClass     @relation(fields: [classId], references: [id], onDelete: Cascade)
-  enrollments StudentEnrollment[]
-  attendance  Attendance[]
-  grades      Grade[]
+  id            String              @id @default(uuid()) @db.VarChar(191)
+  classId       String              @db.VarChar(191)
+  name          String              @db.VarChar(191)
+  academicClass AcademicClass       @relation(fields: [classId], references: [id], onDelete: Cascade)
+  enrollments   StudentEnrollment[]
+  attendance    Attendance[]
+  grades        Grade[]
 
   @@unique([classId, name])
   @@index([classId])
@@ -131,8 +131,8 @@ model ClassSection {
 }
 
 model TeacherClass {
-  teacherId String
-  classId   String
+  teacherId String        @db.VarChar(191)
+  classId   String        @db.VarChar(191)
   teacher   User          @relation(fields: [teacherId], references: [id], onDelete: Cascade)
   class     AcademicClass @relation(fields: [classId], references: [id], onDelete: Cascade)
 
@@ -142,9 +142,9 @@ model TeacherClass {
 }
 
 model StudentEnrollment {
-  studentId String
-  sectionId String
-  student   Student     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  studentId String       @db.VarChar(191)
+  sectionId String       @db.VarChar(191)
+  student   Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
   section   ClassSection @relation(fields: [sectionId], references: [id], onDelete: Cascade)
 
   @@id([studentId, sectionId])
@@ -153,14 +153,14 @@ model StudentEnrollment {
 }
 
 model Attendance {
-  id        String           @id @default(uuid())
-  studentId String
-  sectionId String
-  teacherId String
+  id        String           @id @default(uuid()) @db.VarChar(191)
+  studentId String           @db.VarChar(191)
+  sectionId String           @db.VarChar(191)
+  teacherId String           @db.VarChar(191)
   date      DateTime         @db.Date
   status    AttendanceStatus
-  time      String           @default("—")
-  remarks   String           @default("")
+  time      String           @default("—") @db.VarChar(191)
+  remarks   String           @default("") @db.VarChar(191)
   student   Student          @relation(fields: [studentId], references: [id], onDelete: Cascade)
   section   ClassSection     @relation(fields: [sectionId], references: [id], onDelete: Cascade)
   teacher   User             @relation(fields: [teacherId], references: [id], onDelete: Restrict)
@@ -174,10 +174,10 @@ model Attendance {
 }
 
 model Grade {
-  id           String       @id @default(uuid())
-  studentId    String
-  sectionId    String
-  period       String
+  id           String       @id @default(uuid()) @db.VarChar(191)
+  studentId    String       @db.VarChar(191)
+  sectionId    String       @db.VarChar(191)
+  period       String       @db.VarChar(191)
   quizzes      Float        @default(0)
   examinations Float        @default(0)
   activities   Float        @default(0)
@@ -191,10 +191,10 @@ model Grade {
 }
 
 model Notification {
-  id        String   @id @default(uuid())
-  userId    String
-  title     String
-  detail    String
+  id        String   @id @default(uuid()) @db.VarChar(191)
+  userId    String   @db.VarChar(191)
+  title     String   @db.VarChar(191)
+  detail    String   @db.VarChar(191)
   read      Boolean  @default(false)
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
@@ -204,12 +204,12 @@ model Notification {
 }
 
 model AuditLog {
-  id        String   @id @default(uuid())
-  type      String
-  action    String
-  detail    String
-  target    String
-  actorId   String?
+  id        String   @id @default(uuid()) @db.VarChar(191)
+  type      String   @db.VarChar(191)
+  action    String   @db.VarChar(191)
+  detail    String   @db.VarChar(191)
+  target    String   @db.VarChar(191)
+  actorId   String?  @db.VarChar(191)
   actor     User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
   createdAt DateTime @default(now())
 
@@ -220,9 +220,9 @@ model AuditLog {
 }
 
 model Session {
-  id        String   @id @default(uuid())
-  tokenHash String   @unique
-  userId    String
+  id        String   @id @default(uuid()) @db.VarChar(191)
+  tokenHash String   @unique @db.VarChar(191)
+  userId    String   @db.VarChar(191)
   expiresAt DateTime
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
@@ -233,9 +233,9 @@ model Session {
 }
 
 model PasswordResetToken {
-  id        String   @id @default(uuid())
-  tokenHash String   @unique
-  userId    String
+  id        String   @id @default(uuid()) @db.VarChar(191)
+  tokenHash String   @unique @db.VarChar(191)
+  userId    String   @db.VarChar(191)
   expiresAt DateTime
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
