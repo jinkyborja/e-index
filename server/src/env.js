@@ -7,19 +7,19 @@ const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(serverDirectory, '../../.env') });
 dotenv.config({ path: path.resolve(serverDirectory, '../../src/.env') });
 
-function booleanEnvironment(defaultValue) {
-  return z.preprocess(
-    value => typeof value === 'string' ? value.toLowerCase() : value,
-    z.enum(['true', 'false']).default(defaultValue ? 'true' : 'false')
-  ).transform(value => value === 'true');
+// Returns a reason that is safe to log. It must never include the value, and
+// must not throw, because URL errors carry the full address and password.
+export function databaseUrlProblem(value) {
+  if (/^\s*["']|["']\s*$/.test(value)) return 'remove the quotes around it';
+  if (/[<>]/.test(value)) return 'replace every <placeholder>';
+  if (!/^postgres(ql)?:\/\//.test(value)) return 'it must start with postgresql://';
+  if (!URL.canParse(value)) return 'it is not a valid URL; URL-encode special characters in the password';
+  return null;
 }
 
 export function missingRequiredEnvironment(source) {
   const missing = [];
-  if (!source.DATABASE_URL?.trim()) {
-    missing.push(...['DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME']
-      .filter(name => !String(source[name] ?? '').trim()));
-  }
+  if (!String(source.DATABASE_URL ?? '').trim()) missing.push('DATABASE_URL');
   if (!String(source.JWT_SECRET ?? '').trim()) missing.push('JWT_SECRET');
   return missing;
 }
@@ -27,14 +27,7 @@ export function missingRequiredEnvironment(source) {
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
-  DATABASE_URL: z.string().url().refine(value => ['postgresql:', 'postgres:'].includes(new URL(value).protocol)).optional(),
-  DB_HOST: z.string().min(1).optional(),
-  DB_PORT: z.coerce.number().int().min(1).max(65535).optional(),
-  DB_USER: z.string().min(1).optional(),
-  DB_PASSWORD: z.string().min(1).optional(),
-  DB_NAME: z.string().min(1).optional(),
-  DB_SSL: booleanEnvironment(false),
-  DB_SSL_REJECT_UNAUTHORIZED: booleanEnvironment(true),
+  DATABASE_URL: z.string().refine(value => !value.trim() || !databaseUrlProblem(value)).optional(),
   DB_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(10000),
   JWT_SECRET: z.string().min(32).optional(),
   BREVO_API_KEY: z.string().min(1).optional(),
@@ -51,6 +44,7 @@ const parsed = envSchema.safeParse(process.env);
 if (!parsed.success) {
   const invalidNames = [...new Set(parsed.error.issues.map(issue => issue.path[0]).filter(Boolean))];
   console.error(`Invalid environment variables: ${invalidNames.join(', ') || 'unknown'}`);
+  if (invalidNames.includes('DATABASE_URL')) console.error(`DATABASE_URL: ${databaseUrlProblem(process.env.DATABASE_URL)}.`);
   throw new Error('Invalid server environment configuration.');
 }
 

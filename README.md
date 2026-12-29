@@ -12,15 +12,15 @@ A Svelte + Vite frontend and Express/Prisma API for the E-Index Administration a
 
 The backend reads process environment variables and the existing project-root `.env` and `src/.env` files; it does not print their contents. Keep the existing credentials in place—do not copy or replace them.
 
-The API uses `DATABASE_URL` when configured. Otherwise, it builds the Prisma URL in memory from `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, and `DB_NAME`. For Supabase, use the Session pooler string (port 5432, user `postgres.<project-ref>`) and leave `DB_SSL` unset: remote connections require TLS automatically. `DB_SSL=true` with `DB_SSL_REJECT_UNAUTHORIZED=true` also verifies the server certificate, which fails for Supabase unless its CA certificate is supplied through `sslcert`. Connections are limited to 5 unless the URL sets `connection_limit`. `DB_CONNECT_TIMEOUT_MS` configures the Prisma connection timeout in milliseconds (default `10000`, accepted range `1000`–`120000`). These settings also apply when the API builds the URL from the split `DB_*` values. Prisma CLI commands use the same connection configuration.
+The API connects with `DATABASE_URL` only; the older split `DB_HOST`-style settings are ignored. For Supabase, use the Session pooler string (port 5432, user `postgres.<project-ref>`). Remote connections require TLS automatically, and connections are limited to 5 unless the URL sets `connection_limit`. `DB_CONNECT_TIMEOUT_MS` configures the Prisma connection timeout in milliseconds (default `10000`, accepted range `1000`–`120000`). Prisma CLI commands use the same connection configuration, except `prisma generate`, which needs no environment variables.
 
 ### Environment variable checklist
 
 | Variable(s) | Required | Used for |
 | --- | --- | --- |
-| `DATABASE_URL` or `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | One complete database configuration is required | PostgreSQL connection; `DATABASE_URL` takes precedence |
+| `DATABASE_URL` | Required at startup | PostgreSQL connection |
 | `JWT_SECRET` | Required at startup (minimum 32 characters) | Validated as requested; current authentication uses database-backed sessions and does not use JWT signing |
-| `DB_SSL`, `DB_SSL_REJECT_UNAUTHORIZED`, `DB_CONNECT_TIMEOUT_MS` | Optional; defaults apply | PostgreSQL TLS and connect timeout |
+| `DB_CONNECT_TIMEOUT_MS` | Optional; default applies | PostgreSQL connect timeout |
 | `NODE_ENV`, `PORT` | Optional; defaults apply | Runtime mode and HTTP listener |
 | `CORS_ORIGINS` or `FRONTEND_ORIGINS` | Optional; defaults apply | API origin allowlist; `CORS_ORIGINS` takes precedence |
 | `FRONTEND_URL` | Optional | Fallback host for password-reset and registration-decision links |

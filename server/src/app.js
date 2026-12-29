@@ -15,15 +15,7 @@ function databaseErrorCode(error) {
 
 function safeDatabaseErrorMessage(error) {
   let message = String(error?.message || 'Database health check failed');
-  const sensitiveValues = [
-    env.DATABASE_URL,
-    env.DB_PASSWORD,
-    env.DB_USER,
-    env.DB_HOST,
-    env.DB_PASSWORD ? encodeURIComponent(env.DB_PASSWORD) : '',
-    env.DB_USER ? encodeURIComponent(env.DB_USER) : ''
-  ].filter(Boolean).sort((a, b) => b.length - a.length);
-  for (const value of sensitiveValues) message = message.replaceAll(value, '[redacted]');
+  if (env.DATABASE_URL) message = message.replaceAll(env.DATABASE_URL, '[redacted]');
   return message
     .replace(/\b(?:mysql|postgres(?:ql)?):\/\/[^\s"'`]+/gi, '[redacted-url]')
     .replace(/(?:database server|server|host)\s+at\s+[`'"]?[^`'"\s]+[`'"]?/gi, '[redacted-endpoint]')

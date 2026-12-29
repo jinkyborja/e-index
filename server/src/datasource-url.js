@@ -7,20 +7,9 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const DEFAULT_CONNECTION_LIMIT = '5';
 
 export function buildDatasourceUrl(config) {
-  let url;
-  if (config.DATABASE_URL) {
-    url = new URL(config.DATABASE_URL);
-  } else {
-    const username = encodeURIComponent(config.DB_USER);
-    const password = encodeURIComponent(config.DB_PASSWORD);
-    const database = encodeURIComponent(config.DB_NAME);
-    url = new URL(`postgresql://${username}:${password}@${config.DB_HOST}:${config.DB_PORT}/${database}`);
-  }
+  const url = new URL(config.DATABASE_URL);
 
-  if (config.DB_SSL) {
-    url.searchParams.set('sslmode', 'require');
-    url.searchParams.set('sslaccept', config.DB_SSL_REJECT_UNAUTHORIZED ? 'strict' : 'accept_invalid_certs');
-  } else if (!url.searchParams.has('sslmode') && !LOCAL_HOSTS.has(url.hostname)) {
+  if (!url.searchParams.has('sslmode') && !LOCAL_HOSTS.has(url.hostname)) {
     url.searchParams.set('sslmode', 'require');
   }
   if (!url.searchParams.has('connection_limit')) {
