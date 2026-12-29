@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { MAX_EMAIL_LENGTH } from '../../shared/limits.js';
 import { env } from './env.js';
 import { EmailDeliveryError, sendPasswordResetEmail } from './brevo.js';
 import { asyncHandler, HttpError } from './errors.js';
@@ -21,7 +22,7 @@ const loginSchema = z.object({
 
 const registrationSchema = z.object({
   name: z.string().trim().min(1, 'Enter your full name.').max(120, 'Full name must be 120 characters or fewer.'),
-  email: z.string().trim().email('Enter a valid school email address.').max(254, 'Email must be 254 characters or fewer.').transform(value => value.toLowerCase()),
+  email: z.string().trim().email('Enter a valid school email address.').max(MAX_EMAIL_LENGTH, `Email must be ${MAX_EMAIL_LENGTH} characters or fewer.`).transform(value => value.toLowerCase()),
   ...collegeSelectionFields,
   password: z.string().min(8, 'Password must be at least 8 characters.').max(128, 'Password must be 128 characters or fewer.'),
   confirmPassword: z.string().min(8, 'Confirm your password.').max(128, 'Password must be 128 characters or fewer.')

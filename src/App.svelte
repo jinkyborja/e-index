@@ -14,7 +14,9 @@
   import { navigate, routeLocation, watchHistory } from './utils/router.js';
   import { dashboardPath, pathForPage, resolvePortalRoute } from './utils/routes.js';
   import { exportCsv } from './utils/export.js';
-  import { manilaDate, manilaTime } from './utils/manila-time.js';
+  import { manilaDate, manilaTime } from '../shared/manila-time.js';
+  import { MAX_CONFIRMATION_REFERENCE_LENGTH, MAX_EMAIL_LENGTH, MAX_REMARKS_LENGTH } from '../shared/limits.js';
+  import { attendanceShares, countAttendance, donutStyle } from './utils/attendance-shares.js';
   import { enrollmentsOf, isEnrolled } from './utils/enrollments.js';
   import {
     LayoutDashboard, Users, GraduationCap, Clock3, ClipboardList, Activity,
@@ -65,6 +67,7 @@
   let selectedTab = 'Attendance';
   let selectedClass = '';
   let selectedDate = manilaDate();
+  let latestAttendanceDate = manilaDate();
   let showModal = false;
   let modalTitle = '';
   let notice = '';
@@ -238,10 +241,10 @@
     && (studentYearFilter === 'All Year Levels' || s.year === studentYearFilter)
     && (studentCollegeFilter === 'All Colleges' || (s.collegeName || s.college || s.department) === studentCollegeFilter)
     && (studentStatusFilter === 'All Statuses' || String(s.status).toLowerCase() === studentStatusFilter.toLowerCase()));
-  $: visibleTeachers = sortRecords(filteredTeachers).slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  $: visibleTeachers = sortRecords(filteredTeachers, sortKey, sortDirection).slice((currentPage - 1) * pageSize, currentPage * pageSize);
   $: studentTotalPages = Math.max(1, Math.ceil(filteredStudents.length / studentPageSize));
-  $: visibleStudents = sortRecords(filteredStudents).slice((studentCurrentPage - 1) * studentPageSize, studentCurrentPage * studentPageSize);
-  $: teacherVisibleStudents = sortRecords(filteredStudents).slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  $: visibleStudents = sortRecords(filteredStudents, sortKey, sortDirection).slice((studentCurrentPage - 1) * studentPageSize, studentCurrentPage * studentPageSize);
+  $: teacherVisibleStudents = sortRecords(filteredStudents, sortKey, sortDirection).slice((currentPage - 1) * pageSize, currentPage * pageSize);
   $: allVisibleStudentsSelected = visibleStudents.length > 0 && visibleStudents.every(student => selectedStudentIds.includes(student.id));
   $: teacherCount = teachers.filter(t => t.role === 'Teacher' && t.status === 'Approved' && t.active !== false).length;
   $: studentCount = students.filter(s => s.status === 'Active').length;
@@ -280,6 +283,7 @@
   $: excusedCount = sectionAttendance.filter(item => item.status === 'Excused').length;
   $: attendanceRate = attendance.length ? Math.round(attendance.filter(item => item.status === 'Present').length / attendance.length * 100) : 0;
   $: reportAttendance = attendance.filter(item => !selectedClass || item.className === selectedClass);
+  $: reportShares = attendanceShares(countAttendance(reportAttendance));
   $: attendanceTrend = groupAttendance(reportAttendance, reportFrequency);
   $: reportGrades = grades.filter(item => (!selectedClass || item.className === selectedClass) && item.period === reportPeriod);
   $: passwordRequirements = {
@@ -308,6 +312,8 @@
     sidebarOpen = false;
     notice = '';
     currentPage = 1;
+    sortKey = '';
+    sortDirection = 1;
     if (label === 'Settings') {
       selectedTab = 'Profile';
       loadSettingsDraft();
@@ -544,10 +550,12 @@
     }
   }
   function isTeacherFormValid(values) {
+    const staffIdOptional = Boolean(modalRecord && !staffIdOf(modalRecord));
     const email = String(values.email || '').trim();
     return Boolean(
       String(values.name || '').trim()
-      && /^\d+$/.test(String(values.id || '').trim())
+      && (staffIdOptional || /^\d+$/.test(String(values.id || '').trim()))
+      && /^\d*$/.test(String(values.id || '').trim())
       && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
       && String(values.collegeId || '').trim()
       && ['APPROVED', 'PENDING', 'INACTIVE', 'REJECTED'].includes(String(values.status || '').toUpperCase())
@@ -572,9 +580,12 @@
       if (successMessage) notify(typeof successMessage === 'function' ? successMessage(result) : successMessage);
       return true;
     } catch (error) {
-      notify(error.message);
+      notify(requestErrorMessage(error));
       return false;
     }
+  }
+  function requestErrorMessage(error) {
+    return (error.code === 'VALIDATION_ERROR' && error.details?.[0]?.message) || error.message;
   }
   function approvalEmailMessage(result) {
     if (!result?.emailNotification) return '';
@@ -595,12 +606,21 @@
     }
     return messages[error.code] || error.message || 'The request could not be completed.';
   }
-  function sortRecords(records) {
-    if (!sortKey) return records;
-    return [...records].sort((a, b) => {
-      if (sortKey === 'time') return (new Date(a.time).getTime() - new Date(b.time).getTime()) * sortDirection;
-      return String(a[sortKey] ?? '').localeCompare(String(b[sortKey] ?? ''), undefined, { numeric: true }) * sortDirection;
-    });
+  // The key and direction are passed in so the tables update when a heading is clicked.
+  function sortRecords(records, key, direction) {
+    if (!key) return records;
+    const isDate = key === 'time' || key === 'registered';
+    const sortValue = record => {
+      if (isDate) return new Date(record[key]).getTime() || 0;
+      return String((key === 'id' ? staffIdOf(record) : record[key]) ?? '');
+    };
+    return [...records].sort((a, b) => (isDate
+      ? sortValue(a) - sortValue(b)
+      : sortValue(a).localeCompare(sortValue(b), undefined, { numeric: true })) * direction);
+  }
+  // Teachers without a staff ID carry their internal account ID in "id".
+  function staffIdOf(record) {
+    return record.id === record.accountId ? '' : record.id;
   }
   function calculateApprovalRate(teacherRecords, registrationRecords) {
     const accounts = new Map(teacherRecords.filter(item => item.role === 'Teacher').map(item => [item.email.toLowerCase(), item.status]));
@@ -700,7 +720,7 @@
     modalRecord = record;
     modalTitle = record ? 'Edit Teacher' : 'Add Teacher';
     modalMode = 'teacher-form';
-    formValues = record ? { ...record } : { name: '', id: '', collegeId: '', email: '', role: 'Teacher', status: 'Approved', active: true };
+    formValues = record ? { ...record, id: staffIdOf(record) } : { name: '', id: '', collegeId: '', email: '', role: 'Teacher', status: 'Approved', active: true };
     teacherFieldErrors = {};
     teacherFormSubmitting = false;
     showModal = true;
@@ -741,7 +761,7 @@
       if (teacherFormSubmitting) return;
       const body = {
         fullName: String(values.name).trim(),
-        staffId,
+        ...(staffId ? { staffId } : {}),
         collegeId: String(values.collegeId).trim(),
         email,
         status: String(values.status).toUpperCase()
@@ -963,8 +983,17 @@
     askConfirmation('attendance-remark', record, 'Confirm remarks update', `Save the attendance remarks for ${record.name}?`, { remarks });
     event.currentTarget.value = record.remarks || '';
   }
+  function rejectFutureDate() {
+    if (selectedDate <= manilaDate()) return;
+    selectedDate = manilaDate();
+    notify('Attendance cannot be recorded for a future date. The date was set to today.');
+  }
   async function simulateRfidScan(event) {
     event.preventDefault();
+    if (!selectedDate || selectedDate > manilaDate()) {
+      rfidFeedback = 'Choose today or an earlier date before scanning.';
+      return;
+    }
     const lookup = rfidValue.trim().toLowerCase();
     const student = students.find(item => String(item.id || '').toLowerCase() === lookup || String(item.rfid || '').toLowerCase() === lookup);
     const matches = enrollmentsOf(student).filter(item => item.className === selectedClass
@@ -1026,7 +1055,7 @@
       await refreshPortalData();
       notify('Profile changes saved.');
     } catch (error) {
-      notify(error.message);
+      notify(requestErrorMessage(error));
     }
   }
   function handlePhotoChange(event) {
@@ -1050,7 +1079,8 @@
   }
   async function changePassword(event) {
     event.preventDefault();
-    const values = Object.fromEntries(new FormData(event.currentTarget).entries());
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form).entries());
     if (values.newPassword !== values.confirmPassword) {
       notify('The new passwords do not match.');
       return;
@@ -1065,7 +1095,7 @@
       notify(error.message);
       return;
     }
-    event.currentTarget.reset();
+    form.reset();
     currentPasswordValue = '';
     newPasswordValue = '';
     confirmPasswordValue = '';
@@ -1190,7 +1220,7 @@
                 </label>
               {/if}
               <label>{authMode === 'signup' ? 'School Email Address' : 'School email'}
-                <span class="auth-input-wrap"><Mail size={16}/><input type="email" autocomplete="email" name="email" maxlength="254" placeholder="Enter your school email address" bind:value={loginEmail} required/></span>
+                <span class="auth-input-wrap"><Mail size={16}/><input type="email" autocomplete="email" name="email" maxlength={MAX_EMAIL_LENGTH} placeholder="Enter your school email address" bind:value={loginEmail} required/></span>
               </label>
               {#if authMode === 'signup'}
                 <label>College / Department
@@ -1320,12 +1350,12 @@
                 <tr>
                   <td><input type="checkbox" checked={selectedRows.includes(t.id)} onchange={() => toggleRow(t.id)} aria-label={`Select ${t.name}`}/></td>
                   <td><button class="table-link" type="button" onclick={() => openTeacherDetails(t)}><div class="name-cell"><span class="initial-badge">{t.name.split(' ').map(part => part[0]).slice(0, 2).join('')}</span><strong>{t.name}</strong></div></button></td>
-                  <td>{t.id}</td><td>{t.collegeName || t.department}{#if t.collegeIsActive === false}<small>Inactive assignment</small>{/if}</td><td>{t.email}</td><td><span class="role-pill">{t.role}</span></td>
+                  <td>{staffIdOf(t) || 'Not assigned'}</td><td>{t.collegeName || t.department}{#if t.collegeIsActive === false}<small>Inactive assignment</small>{/if}</td><td>{t.email}</td><td><span class="role-pill">{t.role}</span></td>
                   <td><span class={`status ${String(t.status).toLowerCase()}`}>{t.status}</span></td><td>{t.registered}</td><td>{t.last}</td>
                   <td><div class="row-actions">
                     <button class="icon-btn row-action" type="button" aria-label={`View ${t.name}`} onclick={() => openTeacherDetails(t)}><Eye size={16}/></button>
                     <button class="icon-btn row-action" type="button" aria-label={`Edit ${t.name}`} onclick={() => openTeacherForm(t)}><Pencil size={15}/></button>
-                    <button class="icon-btn row-action" type="button" aria-label={`${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}`} onclick={() => askConfirmation('teacher-status', t, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} account`, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}'s account?${t.status === 'Pending' ? ' This approves the registration, assigns a staff ID if needed, and emails the teacher.' : ''}`)}><RefreshCw size={15}/></button>
+                    <button class="icon-btn row-action" type="button" aria-label={`${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}`} onclick={() => askConfirmation('teacher-status', t, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} account`, `${t.status === 'Approved' ? 'Deactivate' : 'Activate'} ${t.name}'s account?${['Pending', 'Rejected'].includes(t.status) ? ' This approves the registration, assigns a staff ID if needed, and emails the teacher.' : ''}`)}><RefreshCw size={15}/></button>
                     <button class="icon-btn row-action" type="button" aria-label={`Deactivate ${t.name} and retain records`} onclick={() => askConfirmation('delete-teacher', t, 'Deactivate teacher account', `Deactivate ${t.name}'s account? Existing records will be retained.`)}><Trash2 size={15}/></button>
                   </div></td>
                 </tr>
@@ -1564,12 +1594,12 @@
 
       {:else if page === 'Audit Log' && isAdmin}
         <PageTitle icon={FileText} title="Audit Log" subtitle="Administrative actions recorded by the system."/>
-        <section class="panel table-panel"><div class="toolbar"><div class="search-field"><Search size={16}/><input id="page-search" bind:value={auditSearch} placeholder="Search action, target, or actor..."/></div><select bind:value={auditTypeFilter}><option>All actions</option>{#each [...new Set(audit.map(item => item.type))] as type}<option>{type.charAt(0) + type.slice(1).toLowerCase()}</option>{/each}</select><select bind:value={auditActorFilter}><option>All actors</option>{#each [...new Set(audit.map(item => item.actor))] as actor}<option>{actor}</option>{/each}</select><input class="date-input" type="date" bind:value={auditFrom} aria-label="Filter from date"/><input class="date-input" type="date" bind:value={auditTo} aria-label="Filter to date"/><button class="outline-btn" onclick={() => exportRecords('audit-log.csv', filteredAudit)}><Download size={14}/> Export CSV</button></div><div class="table-scroll"><table><thead><tr><th>EVENT TYPE</th><th>ACTION</th><th>EVENT DETAILS</th><th>TARGET</th><th><button class="sort-button" onclick={() => sortBy('time')}>TIMESTAMP ↕</button></th></tr></thead><tbody>{#each sortRecords(filteredAudit) as a}<tr><td><span class="event-pill">{a.type}</span></td><td>{a.action}</td><td>{a.detail}</td><td>{a.target}</td><td>{a.time}</td></tr>{:else}<tr><td colspan="5" class="empty-table">No audit records match these filters.</td></tr>{/each}</tbody></table></div><div class="table-footer">Showing {filteredAudit.length} records</div></section>
+        <section class="panel table-panel"><div class="toolbar"><div class="search-field"><Search size={16}/><input id="page-search" bind:value={auditSearch} placeholder="Search action, target, or actor..."/></div><select bind:value={auditTypeFilter}><option>All actions</option>{#each [...new Set(audit.map(item => item.type))] as type}<option>{type.charAt(0) + type.slice(1).toLowerCase()}</option>{/each}</select><select bind:value={auditActorFilter}><option>All actors</option>{#each [...new Set(audit.map(item => item.actor))] as actor}<option>{actor}</option>{/each}</select><input class="date-input" type="date" bind:value={auditFrom} aria-label="Filter from date"/><input class="date-input" type="date" bind:value={auditTo} aria-label="Filter to date"/><button class="outline-btn" onclick={() => exportRecords('audit-log.csv', filteredAudit)}><Download size={14}/> Export CSV</button></div><div class="table-scroll"><table><thead><tr><th>EVENT TYPE</th><th>ACTION</th><th>EVENT DETAILS</th><th>TARGET</th><th><button class="sort-button" onclick={() => sortBy('time')}>TIMESTAMP ↕</button></th></tr></thead><tbody>{#each sortRecords(filteredAudit, sortKey, sortDirection) as a}<tr><td><span class="event-pill">{a.type}</span></td><td>{a.action}</td><td>{a.detail}</td><td>{a.target}</td><td>{a.time}</td></tr>{:else}<tr><td colspan="5" class="empty-table">No audit records match these filters.</td></tr>{/each}</tbody></table></div><div class="table-footer">Showing {filteredAudit.length} records</div></section>
 
       {:else if page === 'Attendance & RFID'}
         <PageTitle icon={ScanLine} title="Attendance" subtitle="Record and view student attendance." action="Take Attendance" onAction={() => document.getElementById('rfid-input')?.focus()}/>
-        <section class="panel attendance-controls"><label>Select Class<select bind:value={selectedClass}>{#each classes as c}<option>{c.name}</option>{/each}</select></label><label>Section<select bind:value={attendanceSection}><option>All Sections</option>{#each selectedClassData?.sectionNames || [] as section}<option>{section}</option>{/each}</select></label><label>Date<input type="date" bind:value={selectedDate}/></label><button class="primary load-btn" onclick={() => { attendanceSearch = ''; notify(`${sectionAttendance.length} attendance record(s) loaded.`); }}> <ClipboardCheck size={15}/> Load Attendance</button></section>
-        <div class="attendance-layout"><section class="rfid-card"><h3>RFID Scan Station</h3><div class="rfid-symbol"><ScanLine size={48}/></div><strong>{rfidFeedback}</strong><span class="listening"><i></i> RFID scan simulation</span><form class="rfid-scan-form" onsubmit={simulateRfidScan}><input id="rfid-input" bind:value={rfidValue} aria-label="RFID or student ID" placeholder="Enter RFID or student ID" required/><button class="primary tiny" type="submit">Scan</button></form></section><div class="attendance-right"><div class="attendance-stats"><MiniStat tone="green" icon={CheckCircle2} label="Present" value={String(presentCount)}/><MiniStat tone="pink" icon={XCircle} label="Absent" value={String(absentCount)}/><MiniStat tone="orange" icon={Clock} label="Late" value={String(lateCount)}/><MiniStat tone="violet" icon={AlertCircle} label="Excused" value={String(excusedCount)}/></div><section class="panel compact-table"><div class="panel-heading"><h3>Attendance Records</h3><button class="text-link" onclick={() => exportRecords('attendance.csv', sectionAttendance)}><Download size={13}/> Export</button></div><div class="toolbar attendance-toolbar"><div class="search-field"><Search size={14}/><input bind:value={attendanceSearch} placeholder="Search student ID or RFID..."/></div></div><div class="table-scroll"><table><thead><tr><th>Student ID</th><th>Name</th><th>Status</th><th>Time In</th><th>Remarks</th></tr></thead><tbody>{#each filteredAttendance as item}<tr><td>{item.id}</td><td>{item.name}</td><td><select class="attendance-status" value={item.status} onchange={event => requestAttendanceStatus(item, event.currentTarget.value, event)} aria-label={`Attendance status for ${item.name}`}><option>Present</option><option>Absent</option><option>Late</option><option>Excused</option></select></td><td>{item.time}</td><td><input class="remarks-input" value={item.remarks || ''} aria-label={`Remarks for ${item.name}`} onchange={event => requestAttendanceRemark(item, event.currentTarget.value, event)} placeholder="Add remarks"/></td></tr>{:else}<tr><td colspan="5" class="empty-table">No attendance records for this class, section, and date.</td></tr>{/each}</tbody></table></div></section></div></div>
+        <section class="panel attendance-controls"><label>Select Class<select bind:value={selectedClass}>{#each classes as c}<option>{c.name}</option>{/each}</select></label><label>Section<select bind:value={attendanceSection}><option>All Sections</option>{#each selectedClassData?.sectionNames || [] as section}<option>{section}</option>{/each}</select></label><label>Date<input type="date" max={latestAttendanceDate} bind:value={selectedDate} onfocus={() => latestAttendanceDate = manilaDate()} onchange={rejectFutureDate}/></label><button class="primary load-btn" onclick={() => { attendanceSearch = ''; notify(`${sectionAttendance.length} attendance record(s) loaded.`); }}> <ClipboardCheck size={15}/> Load Attendance</button></section>
+        <div class="attendance-layout"><section class="rfid-card"><h3>RFID Scan Station</h3><div class="rfid-symbol"><ScanLine size={48}/></div><strong>{rfidFeedback}</strong><span class="listening"><i></i> RFID scan simulation</span><form class="rfid-scan-form" onsubmit={simulateRfidScan}><input id="rfid-input" bind:value={rfidValue} aria-label="RFID or student ID" placeholder="Enter RFID or student ID" required/><button class="primary tiny" type="submit">Scan</button></form></section><div class="attendance-right"><div class="attendance-stats"><MiniStat tone="green" icon={CheckCircle2} label="Present" value={String(presentCount)}/><MiniStat tone="pink" icon={XCircle} label="Absent" value={String(absentCount)}/><MiniStat tone="orange" icon={Clock} label="Late" value={String(lateCount)}/><MiniStat tone="violet" icon={AlertCircle} label="Excused" value={String(excusedCount)}/></div><section class="panel compact-table"><div class="panel-heading"><h3>Attendance Records</h3><button class="text-link" onclick={() => exportRecords('attendance.csv', sectionAttendance)}><Download size={13}/> Export</button></div><div class="toolbar attendance-toolbar"><div class="search-field"><Search size={14}/><input bind:value={attendanceSearch} placeholder="Search student ID or RFID..."/></div></div><div class="table-scroll"><table><thead><tr><th>Student ID</th><th>Name</th><th>Status</th><th>Time In</th><th>Remarks</th></tr></thead><tbody>{#each filteredAttendance as item}<tr><td>{item.id}</td><td>{item.name}</td><td><select class="attendance-status" value={item.status} onchange={event => requestAttendanceStatus(item, event.currentTarget.value, event)} aria-label={`Attendance status for ${item.name}`}><option>Present</option><option>Absent</option><option>Late</option><option>Excused</option></select></td><td>{item.time}</td><td><input class="remarks-input" maxlength={MAX_REMARKS_LENGTH} value={item.remarks || ''} aria-label={`Remarks for ${item.name}`} onchange={event => requestAttendanceRemark(item, event.currentTarget.value, event)} placeholder="Add remarks"/></td></tr>{:else}<tr><td colspan="5" class="empty-table">No attendance records for this class, section, and date.</td></tr>{/each}</tbody></table></div></section></div></div>
 
       {:else if page === 'Classes & Sections'}
         <PageTitle icon={BookOpen} title="Classes & Sections" subtitle="Manage your assigned classes and sections." action="View Class Details" onAction={() => openModal('Class Details', selectedClassData, 'class-view')}/>
@@ -1580,7 +1610,7 @@
         <PageTitle icon={FileBarChart} title="Reports & Analytics" subtitle="View reports and analytics for your classes." action="Export Report" onAction={() => exportRecords(`${selectedTab.toLowerCase().replaceAll(' ', '-')}-report.csv`, selectedTab === 'Grades' || selectedTab === 'Student Performance' ? reportGrades : reportAttendance)}/>
         <div class="tabs report-tabs"><button class:chosen={selectedTab === 'Attendance'} onclick={() => selectedTab = 'Attendance'}>Attendance</button><button class:chosen={selectedTab === 'Grades'} onclick={() => selectedTab = 'Grades'}>Grades</button><button class:chosen={selectedTab === 'Student Performance'} onclick={() => selectedTab = 'Student Performance'}>Student Performance</button></div>
         <section class="panel report-filters"><label>Class<select bind:value={selectedClass}>{#each classes as classItem}<option>{classItem.name}</option>{:else}<option value="">No classes available</option>{/each}</select></label><label>Grading period<select bind:value={reportPeriod}>{#each reportPeriods as period}<option>{period}</option>{:else}<option value="">No grading periods</option>{/each}</select></label><label>Trend interval<select bind:value={reportFrequency}><option>Daily</option><option>Weekly</option><option>Monthly</option></select></label></section>
-        {#if selectedTab === 'Attendance'}<div class="report-grid"><section class="panel chart-panel"><h3>Attendance Overview</h3><div class="donut-wrap"><div class="donut report-donut"><div><strong>{reportAttendance.length ? Math.round(reportAttendance.filter(item => item.status === 'Present').length / reportAttendance.length * 100) : 0}%</strong></div></div><div class="legend"><p><i class="dot plum"></i>Present <b>{reportAttendance.length ? Math.round(reportAttendance.filter(item => item.status === 'Present').length / reportAttendance.length * 100) : 0}%</b></p><p><i class="dot rose"></i>Absent <b>{reportAttendance.length ? Math.round(reportAttendance.filter(item => item.status === 'Absent').length / reportAttendance.length * 100) : 0}%</b></p><p><i class="dot green"></i>Late <b>{reportAttendance.length ? Math.round(reportAttendance.filter(item => item.status === 'Late').length / reportAttendance.length * 100) : 0}%</b></p></div></div></section><section class="panel chart-panel"><h3>Attendance by {reportFrequency.toLowerCase()}</h3>{#each attendanceTrend as group}<div class="report-data-row"><span>{group.label} · {group.total} records</span><strong>{Math.round(group.present / group.total * 100)}% present</strong></div>{:else}<p class="empty-inline">No attendance records are available for this class.</p>{/each}</section></div>
+        {#if selectedTab === 'Attendance'}<div class="report-grid"><section class="panel chart-panel"><h3>Attendance Overview</h3><div class="donut-wrap"><div class="donut report-donut" style={donutStyle(reportShares)}><div><strong>{reportShares[0].percent}%</strong></div></div><div class="legend">{#each reportShares as share}<p><i class={`dot ${share.tone}`}></i>{share.label} <b>{share.percent}%</b></p>{/each}</div></div></section><section class="panel chart-panel"><h3>Attendance by {reportFrequency.toLowerCase()}</h3>{#each attendanceTrend as group}<div class="report-data-row"><span>{group.label} · {group.total} records</span><strong>{attendanceShares(group)[0].percent}% present</strong></div>{:else}<p class="empty-inline">No attendance records are available for this class.</p>{/each}</section></div>
         {:else}<section class="panel table-panel"><div class="panel-heading"><h3>{selectedTab === 'Grades' ? 'Academic Records' : 'Student Performance'}</h3></div><div class="table-scroll"><table><thead><tr><th>Student</th><th>Class / Section</th><th>Quizzes</th><th>Examinations</th><th>Activities</th><th>Assessments</th><th>Average</th></tr></thead><tbody>{#each reportGrades as grade}<tr><td>{students.find(student => student.id === grade.studentId)?.name || grade.studentId}</td><td>{grade.className} / {grade.section}</td><td>{grade.quizzes}</td><td>{grade.examinations}</td><td>{grade.activities}</td><td>{grade.assessments}</td><td>{Math.round((grade.quizzes + grade.examinations + grade.activities + grade.assessments) / 4)}%</td></tr>{:else}<tr><td colspan="7" class="empty-table">No academic records are available for this class and grading period.</td></tr>{/each}</tbody></table></div></section>{/if}
 
       {:else if page === 'Settings'}
@@ -1630,7 +1660,7 @@
                   <div class="form-grid">
                     <label>First Name<span class="teacher-profile-field"><UserRound size={16}/><input name="firstName" value={userSettings.firstName} required oninput={event => updateProfileEdited(event.currentTarget.form)}/></span></label>
                     <label>Last Name<span class="teacher-profile-field"><UserRound size={16}/><input name="lastName" value={userSettings.lastName} required oninput={event => updateProfileEdited(event.currentTarget.form)}/></span></label>
-                    <label class="full">Email Address<span class="teacher-profile-field"><Mail size={16}/><input name="email" type="email" value={userSettings.email} required oninput={event => updateProfileEdited(event.currentTarget.form)}/></span></label>
+                    <label class="full">Email Address<span class="teacher-profile-field"><Mail size={16}/><input name="email" type="email" maxlength={MAX_EMAIL_LENGTH} value={userSettings.email} required oninput={event => updateProfileEdited(event.currentTarget.form)}/></span></label>
                     <label class="full">{isAdmin ? 'Department' : 'College / Department'}<span class="teacher-profile-field">{#if isAdmin}<Building2 size={16}/><input name="department" value={userSettings.department} required oninput={event => updateProfileEdited(event.currentTarget.form)}/>{:else}<Building2 size={16}/><select class="teacher-profile-college-select" name="collegeId" value={userSettings.collegeId || ''} onchange={event => updateProfileEdited(event.currentTarget.form)}>{#if userSettings.collegeId && !activeCollegeChoices.some(college => college.id === userSettings.collegeId)}<option value={userSettings.collegeId}>{userSettings.collegeName || userSettings.department}{userSettings.collegeIsActive === false ? ' (inactive — existing assignment)' : ' (current assignment)'}</option>{/if}{#if !userSettings.collegeId}<option value="" disabled>Select your college</option>{/if}{#each activeCollegeChoices as college}<option value={college.id}>{college.name}</option>{/each}</select><ChevronDown class="teacher-profile-college-chevron" size={16} aria-hidden="true"/>{/if}</span></label>
                     {#if !isAdmin && collegeChoicesError}<p class="auth-error" role="alert">{collegeChoicesError}</p>{/if}
                   </div>
@@ -1871,17 +1901,17 @@
 {#if showModal}<div class:admin-modal={isAdmin} class="modal-backdrop" role="presentation" onclick={(event) => event.target === event.currentTarget && !collegeActivationSubmitting && !teacherFormSubmitting && !bulkRegistrationSubmitting && !registrationDecisionSubmitting && closeModal()}><div class:activation-modal={modalMode === 'college-activate'} class:teacher-form-modal={modalMode === 'teacher-form'} class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-heading" aria-describedby={modalMode === 'college-activate' ? 'college-activation-description' : undefined} tabindex="-1"><button class="icon-btn modal-close" aria-label="Close dialog" disabled={collegeActivationSubmitting || teacherFormSubmitting || bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}><X size={18}/></button><div class="modal-symbol">{#if modalMode === 'college-activate'}<Building2 size={22}/>{:else if modalMode === 'teacher-form'}<UserRound size={22}/>{:else}<Users size={22}/>{/if}</div><h2 id="modal-heading">{modalTitle}</h2>
   {#if modalMode === 'teacher-form'}
     <p>{modalRecord ? 'Update the teacher profile and access status.' : 'A secure password setup link will be sent to the teacher email.'}</p>
-    <small class="teacher-form-required-note">All fields are required.</small>
+    <small class="teacher-form-required-note">{modalRecord && !staffIdOf(modalRecord) ? 'All fields are required except Staff ID, which is assigned on approval if left blank.' : 'All fields are required.'}</small>
     <form class="teacher-form" aria-busy={teacherFormSubmitting} onsubmit={submitModalForm}>
       <fieldset class="teacher-form-fields" disabled={teacherFormSubmitting}>
         <label class="teacher-form-field">
           <span>Full Name</span>
-          <span class="teacher-input-wrap"><UserRound size={16}/><input name="name" bind:value={formValues.name} autocomplete="name" required aria-invalid={Boolean(teacherFieldErrors.name)} aria-describedby={teacherFieldErrors.name ? 'teacher-name-error' : undefined} oninput={event => updateTeacherFieldError(event)} onblur={event => updateTeacherFieldError(event, true)}/></span>
+          <span class="teacher-input-wrap"><UserRound size={16}/><input name="name" maxlength="120" bind:value={formValues.name} autocomplete="name" required aria-invalid={Boolean(teacherFieldErrors.name)} aria-describedby={teacherFieldErrors.name ? 'teacher-name-error' : undefined} oninput={event => updateTeacherFieldError(event)} onblur={event => updateTeacherFieldError(event, true)}/></span>
           {#if teacherFieldErrors.name}<small class="teacher-field-error" id="teacher-name-error">{teacherFieldErrors.name}</small>{/if}
         </label>
         <label class="teacher-form-field">
           <span>Staff ID</span>
-          <span class="teacher-input-wrap"><KeyRound size={16}/><input name="id" bind:value={formValues.id} inputmode="numeric" pattern="[0-9]+" title="Use numbers only." required aria-invalid={Boolean(teacherFieldErrors.id)} aria-describedby={teacherFieldErrors.id ? 'teacher-id-error' : undefined} oninput={event => updateTeacherFieldError(event)} onblur={event => updateTeacherFieldError(event, true)}/></span>
+          <span class="teacher-input-wrap"><KeyRound size={16}/><input name="id" bind:value={formValues.id} inputmode="numeric" pattern="[0-9]+" title="Use numbers only." required={!modalRecord || Boolean(staffIdOf(modalRecord))} placeholder={modalRecord && !staffIdOf(modalRecord) ? 'Assigned automatically on approval' : ''} aria-invalid={Boolean(teacherFieldErrors.id)} aria-describedby={teacherFieldErrors.id ? 'teacher-id-error' : undefined} oninput={event => updateTeacherFieldError(event)} onblur={event => updateTeacherFieldError(event, true)}/></span>
           {#if teacherFieldErrors.id}<small class="teacher-field-error" id="teacher-id-error">{teacherFieldErrors.id}</small>{/if}
         </label>
         <label class="teacher-form-field">
@@ -1894,7 +1924,7 @@
         </label>
         <label class="teacher-form-field">
           <span>Email Address</span>
-          <span class="teacher-input-wrap"><Mail size={16}/><input name="email" bind:value={formValues.email} type="email" autocomplete="email" required aria-invalid={Boolean(teacherFieldErrors.email)} aria-describedby={teacherFieldErrors.email ? 'teacher-email-error' : undefined} oninput={event => updateTeacherFieldError(event)} onblur={event => updateTeacherFieldError(event, true)}/></span>
+          <span class="teacher-input-wrap"><Mail size={16}/><input name="email" bind:value={formValues.email} type="email" maxlength={MAX_EMAIL_LENGTH} autocomplete="email" required aria-invalid={Boolean(teacherFieldErrors.email)} aria-describedby={teacherFieldErrors.email ? 'teacher-email-error' : undefined} oninput={event => updateTeacherFieldError(event)} onblur={event => updateTeacherFieldError(event, true)}/></span>
           {#if teacherFieldErrors.email}<small class="teacher-field-error" id="teacher-email-error">{teacherFieldErrors.email}</small>{/if}
         </label>
         <label class="teacher-form-field teacher-status-field">
@@ -1920,7 +1950,7 @@
       </label>
       <label class="activation-reference">
         <span>Confirmation reference</span>
-        <input id="college-confirmation-reference" name="confirmationReference" bind:value={collegeActivationReference} maxlength="500" required placeholder="Official source or confirmation reference"/>
+        <input id="college-confirmation-reference" name="confirmationReference" bind:value={collegeActivationReference} maxlength={MAX_CONFIRMATION_REFERENCE_LENGTH} required placeholder="Official source or confirmation reference"/>
       </label>
       <div class="modal-actions">
         <button class="outline-btn" type="button" disabled={collegeActivationSubmitting} onclick={closeModal}>Cancel</button>
@@ -1930,7 +1960,7 @@
       </div>
     </form>
   {:else if modalMode === 'confirm'}<p>{formValues.detail}</p><div class="modal-actions"><button class="outline-btn" disabled={bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={closeModal}>Cancel</button><button class="primary danger-action" disabled={bulkRegistrationSubmitting || registrationDecisionSubmitting} onclick={runConfirmation}>{#if bulkRegistrationSubmitting}<RefreshCw size={15}/>Approving...{:else if registrationDecisionSubmitting}<RefreshCw size={15}/>Saving...{:else}Confirm{/if}</button></div>
-  {:else if modalMode === 'teacher-view'}<div class="record-details"><p><strong>Staff ID</strong><span>{modalRecord.id}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>Role / Status</strong><span>{modalRecord.role} · {modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button><button class="primary" onclick={() => openTeacherForm(modalRecord)}>Edit Teacher</button></div>
+  {:else if modalMode === 'teacher-view'}<div class="record-details"><p><strong>Staff ID</strong><span>{staffIdOf(modalRecord) || 'Not assigned'}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>Role / Status</strong><span>{modalRecord.role} · {modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button><button class="primary" onclick={() => openTeacherForm(modalRecord)}>Edit Teacher</button></div>
   {:else if modalMode === 'student-view'}<div class="record-details"><p><strong>Student ID</strong><span>{modalRecord.id}</span></p><p><strong>Program / Year</strong><span>{modalRecord.program} · {modalRecord.year}</span></p><p><strong>Enrollment</strong><span>{modalRecord.status}</span></p><p><strong>Class / Section</strong><span>{enrollmentsOf(modalRecord).map(item => `${item.className} · ${item.section}`).join(', ') || '—'}</span></p><p><strong>RFID</strong><span>{modalRecord.rfid || 'Not assigned'}</span></p><strong>Academic records</strong>{#each grades.filter(item => item.studentId === modalRecord.id) as grade}<p><span>{grade.period} · {grade.className}</span><span>{Math.round((grade.quizzes + grade.examinations + grade.activities + grade.assessments) / 4)}% average</span></p>{:else}<p>No academic records available.</p>{/each}<strong>Recent attendance</strong>{#each attendance.filter(item => item.id === modalRecord.id).slice(0, 5) as item}<p><span>{item.date}</span><span>{item.status} · {item.time}</span></p>{:else}<p>No attendance history.</p>{/each}</div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>
   {:else if modalMode === 'registration-view'}<div class="record-details"><p><strong>Email</strong><span>{modalRecord.email}</span></p><p><strong>College / Department</strong><span>{modalRecord.collegeName || modalRecord.department}{modalRecord.collegeIsActive === false ? ' (inactive assignment)' : ''}</span></p><p><strong>Submitted</strong><span>{modalRecord.submitted || '—'}</span></p><p><strong>Status</strong><span>{modalRecord.status}</span></p></div><div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button>{#if modalRecord.status === 'Pending'}<button class="outline-btn" onclick={() => startRegistrationDecision(modalRecord, false)}>Reject</button><button class="primary" onclick={() => startRegistrationDecision(modalRecord, true)}>Approve</button>{/if}</div>
   {:else if modalMode === 'class-view'}{#if modalRecord}<div class="record-details"><p><strong>Course</strong><span>{modalRecord.course}</span></p><p><strong>Year level</strong><span>{modalRecord.year}</span></p><p><strong>Schedule</strong><span>{modalRecord.schedule}</span></p><strong>Sections</strong>{#each modalRecord.sectionNames as section}<p><span>{section}</span><span>{students.filter(student => isEnrolled(student, modalRecord.name, section)).length} students</span></p>{/each}</div>{:else}<p>No class details are available.</p>{/if}<div class="modal-actions"><button class="outline-btn" onclick={closeModal}>Close</button></div>

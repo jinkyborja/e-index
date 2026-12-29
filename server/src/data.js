@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
+import { MAX_CONFIRMATION_REFERENCE_LENGTH, MAX_EMAIL_LENGTH, MAX_REMARKS_LENGTH } from '../../shared/limits.js';
+import { isCalendarDate, manilaDate, manilaTime } from '../../shared/manila-time.js';
 import { env } from './env.js';
 import {
   EmailDeliveryError,
@@ -20,13 +22,12 @@ import {
 const roleName = role => role === 'ADMIN' ? 'admin' : 'teacher';
 const displayStatus = status => status.toLowerCase().replace(/^\w/, letter => letter.toUpperCase());
 const formatDate = value => value ? new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—';
-const formatTime = value => value ? new Date(value).toLocaleTimeString('en-US', { timeZone: 'Asia/Manila', hour: '2-digit', minute: '2-digit' }) : '—';
 const attendanceStatus = status => displayStatus(status);
 const attendanceStatusValue = z.enum(['PRESENT', 'LATE', 'ABSENT', 'EXCUSED']);
 
 const profileSchema = z.object({
   fullName: z.string().trim().min(1).max(120),
-  email: z.string().trim().email().max(254).transform(value => value.toLowerCase()),
+  email: z.string().trim().email().max(MAX_EMAIL_LENGTH, `Email must be ${MAX_EMAIL_LENGTH} characters or fewer.`).transform(value => value.toLowerCase()),
   ...collegeSelectionFields,
   photo: z.string().max(4_000_000).optional()
 });
@@ -80,8 +81,11 @@ async function syncPendingRegistration(tx, userId, status) {
   });
 }
 
-function awaitingApproval(teacher) {
-  return teacher.status === 'PENDING' || teacher.registration?.status === 'PENDING';
+// Pending, rejected, or deactivated before ever being approved.
+function needsApproval(teacher) {
+  if (teacher.status === 'APPROVED') return false;
+  return ['PENDING', 'REJECTED'].includes(teacher.status)
+    || Boolean(teacher.registration && teacher.registration.status !== 'APPROVED');
 }
 
 function rejectReturnToPending(teacher, status) {
@@ -90,7 +94,7 @@ function rejectReturnToPending(teacher, status) {
   }
 }
 
-// Approves teachers that are still awaiting review, exactly as Pending Approvals does.
+// Approves teachers who are not approved yet, exactly as Pending Approvals does.
 async function approveTeachers(tx, actor, teachers) {
   const approved = [];
   for (const teacher of teachers) {
@@ -398,7 +402,8 @@ export function createDataRouter(prisma, {
     const input = z.object({
       officialNameConfirmed: z.literal(true),
       guiuanCampusAssignmentConfirmed: z.literal(true),
-      confirmationReference: z.string().trim().min(1).max(500)
+      confirmationReference: z.string().trim().min(1)
+        .max(MAX_CONFIRMATION_REFERENCE_LENGTH, `Confirmation reference must be ${MAX_CONFIRMATION_REFERENCE_LENGTH} characters or fewer.`)
     }).parse(req.body);
 
     const college = await prisma.$transaction(async tx => {
@@ -464,7 +469,7 @@ export function createDataRouter(prisma, {
   router.post('/teachers', requireRole('ADMIN'), asyncHandler(async (req, res) => {
     const input = z.object({
       fullName: z.string().trim().min(1).max(120),
-      email: z.string().trim().email().max(254).transform(value => value.toLowerCase()),
+      email: z.string().trim().email().max(MAX_EMAIL_LENGTH, `Email must be ${MAX_EMAIL_LENGTH} characters or fewer.`).transform(value => value.toLowerCase()),
       ...collegeSelectionFields,
       staffId: z.string().trim().regex(/^\d{1,32}$/),
       status: z.enum(['APPROVED', 'PENDING'])
@@ -532,9 +537,9 @@ export function createDataRouter(prisma, {
   router.patch('/teachers/:identifier', requireRole('ADMIN'), asyncHandler(async (req, res) => {
     const input = z.object({
       fullName: z.string().trim().min(1).max(120),
-      email: z.string().trim().email().max(254).transform(value => value.toLowerCase()),
+      email: z.string().trim().email().max(MAX_EMAIL_LENGTH, `Email must be ${MAX_EMAIL_LENGTH} characters or fewer.`).transform(value => value.toLowerCase()),
       ...collegeSelectionFields,
-      staffId: z.string().trim().regex(/^\d{1,32}$/),
+      staffId: z.string().trim().regex(/^\d{1,32}$/, 'Staff ID must use numbers only.').optional(),
       status: z.enum(['APPROVED', 'PENDING', 'REJECTED', 'INACTIVE'])
     }).parse(req.body);
     const teacher = await prisma.user.findFirst({
@@ -543,7 +548,7 @@ export function createDataRouter(prisma, {
     });
     if (!teacher) throw new HttpError(404, 'NOT_FOUND', 'The teacher account was not found.');
     rejectReturnToPending(teacher, input.status);
-    const approving = input.status === 'APPROVED' && awaitingApproval(teacher);
+    const approving = input.status === 'APPROVED' && needsApproval(teacher);
     const updated = await prisma.$transaction(async tx => {
       const college = input.collegeId !== undefined || input.department !== undefined
         ? await resolveCollegeSelection(tx, input, {
@@ -552,7 +557,7 @@ export function createDataRouter(prisma, {
         })
         : null;
       if (approving) {
-        await approveTeachers(tx, req.user, [{ ...teacher, fullName: input.fullName, email: input.email, staffId: input.staffId }]);
+        await approveTeachers(tx, req.user, [{ ...teacher, fullName: input.fullName, email: input.email, staffId: input.staffId || teacher.staffId }]);
       }
       const account = await tx.user.update({
         where: { id: teacher.id },
@@ -563,7 +568,7 @@ export function createDataRouter(prisma, {
             collegeId: college.id,
             ...(college.id !== teacher.collegeId || !teacher.department ? { department: college.name } : {})
           } : {}),
-          staffId: input.staffId,
+          ...(input.staffId ? { staffId: input.staffId } : {}),
           status: input.status
         },
         include: { college: true }
@@ -588,7 +593,7 @@ export function createDataRouter(prisma, {
     });
     if (!teacher) throw new HttpError(404, 'NOT_FOUND', 'The teacher account was not found.');
     rejectReturnToPending(teacher, status);
-    if (status === 'APPROVED' && awaitingApproval(teacher)) {
+    if (status === 'APPROVED' && needsApproval(teacher)) {
       const [approved] = await prisma.$transaction(tx => approveTeachers(tx, req.user, [teacher]));
       res.json({ emailNotification: await emailDecision(req, approved, 'APPROVED') });
       return;
@@ -620,7 +625,7 @@ export function createDataRouter(prisma, {
           registration: { select: { status: true } }
         }
       });
-      const toApprove = input.status === 'APPROVED' ? users.filter(awaitingApproval) : [];
+      const toApprove = input.status === 'APPROVED' ? users.filter(needsApproval) : [];
       const others = users.filter(user => !toApprove.includes(user));
       const approvedTeachers = toApprove.length ? await approveTeachers(tx, req.user, toApprove) : [];
       if (others.length) {
@@ -674,7 +679,7 @@ export function createDataRouter(prisma, {
   router.patch('/attendance/:id', requireRole('TEACHER'), asyncHandler(async (req, res) => {
     const input = z.object({
       status: attendanceStatusValue.optional(),
-      remarks: z.string().max(1000).optional()
+      remarks: z.string().max(MAX_REMARKS_LENGTH, `Remarks must be ${MAX_REMARKS_LENGTH} characters or fewer.`).optional()
     }).refine(value => value.status !== undefined || value.remarks !== undefined).parse(req.body);
     const attendance = await prisma.attendance.findFirst({
       where: { id: req.params.id, teacherId: req.user.id },
@@ -686,7 +691,7 @@ export function createDataRouter(prisma, {
       data: {
         ...(input.status ? { status: input.status } : {}),
         ...(input.remarks !== undefined ? { remarks: input.remarks } : {}),
-        ...(input.status ? { time: input.status === 'ABSENT' ? '—' : attendance.time === '—' ? formatTime(new Date()) : attendance.time } : {})
+        ...(input.status ? { time: input.status === 'ABSENT' ? '—' : attendance.time === '—' ? manilaTime() : attendance.time } : {})
       }
     });
     await prisma.auditLog.create({
@@ -699,7 +704,9 @@ export function createDataRouter(prisma, {
     const input = z.object({
       studentId: z.string().min(1).max(191),
       sectionId: z.string().min(1).max(191),
-      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Choose a valid date.')
+        .refine(isCalendarDate, 'Choose a valid date.')
+        .refine(value => value <= manilaDate(), 'Attendance cannot be recorded for a future date.'),
       time: z.string().max(32)
     }).parse(req.body);
     const date = new Date(`${input.date}T00:00:00.000Z`);

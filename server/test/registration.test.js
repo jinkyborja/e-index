@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
 import request from 'supertest';
 import { TEACHER_COLLEGES } from '../../shared/teacher-colleges.js';
+import { manilaDate } from '../../shared/manila-time.js';
+import { attendanceShares } from '../../src/utils/attendance-shares.js';
 
 process.env.DATABASE_URL ||= 'postgresql://test:test@localhost:5432/eindex_test';
 process.env.NODE_ENV = 'test';
@@ -735,6 +737,84 @@ test('activating or editing a pending teacher to Approved does the same as appro
   assert.equal(edited.body.emailNotification, 'submitted');
   assertApproved(context, 'pending-1');
   assert.equal(context.fixture.state.users.find(user => user.id === 'pending-1').staffId, '812345');
+});
+
+test('activating a rejected teacher by any route does the same as approving the registration', async () => {
+  const context = await adminWithPendingTeachers(4);
+  const { fixture, agent } = context;
+  for (const id of ['pending-0', 'pending-1', 'pending-2', 'pending-3']) {
+    fixture.state.users.find(user => user.id === id).status = id === 'pending-3' ? 'INACTIVE' : 'REJECTED';
+    Object.assign(fixture.state.registrations.find(item => item.userId === id), { status: 'REJECTED', decidedAt: new Date(0) });
+  }
+  const direct = await agent.patch('/api/data/teachers/pending-0/status').send({ status: 'APPROVED' });
+  assert.deepEqual([direct.status, direct.body], [200, { emailNotification: 'submitted' }]);
+  const edited = await agent.patch('/api/data/teachers/pending-1').send({
+    fullName: 'Pending 1', email: 'pending1@example.test', status: 'APPROVED'
+  });
+  assert.deepEqual([edited.status, edited.body.emailNotification], [200, 'submitted']);
+  // pending-3 was rejected and then set to Inactive.
+  const bulk = await agent.patch('/api/data/teacher-bulk-status').send({ identifiers: ['pending-2', 'pending-3'], status: 'APPROVED' });
+  assert.deepEqual(bulk.body, { updated: 2, approved: 2, emailsFailed: 0 });
+  for (const id of ['pending-0', 'pending-1', 'pending-2', 'pending-3']) {
+    assertApproved(context, id);
+    assert.ok(fixture.state.registrations.find(item => item.userId === id).decidedAt > new Date(0));
+  }
+});
+
+test('a pending teacher can be edited without a staff ID', async () => {
+  const { fixture, agent, emails } = await adminWithPendingTeachers(1);
+  const response = await agent.patch('/api/data/teachers/pending-0').send({
+    fullName: 'Renamed', email: 'pending0@example.test', status: 'PENDING'
+  });
+  assert.equal(response.status, 200);
+  const user = fixture.state.users.find(item => item.id === 'pending-0');
+  assert.deepEqual([user.fullName, user.staffId, user.status, emails.length], ['Renamed', null, 'PENDING', 0]);
+});
+
+test('unreadable and over-long input is refused with a clear 400', async () => {
+  const { fixture, agent } = await adminWithPendingTeachers(0);
+  const malformed = await agent.post('/api/auth/login').set('Content-Type', 'application/json').send('{bad json');
+  assert.deepEqual([malformed.status, malformed.body.error.code], [400, 'INVALID_JSON']);
+  const email = `${'a'.repeat(60)}@${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(20)}.test`;
+  const registration = await request(appFor(fixture)).post('/api/auth/register').send({ ...registrationPayload(1, TEST_COLLEGES[0]), email });
+  assert.equal(registration.status, 400);
+  assert.match(registration.body.error.details[0].message, /191 characters or fewer/);
+  const activation = await agent.post(`/api/data/colleges/${TEST_COLLEGES[0].id}/activate`).send({
+    officialNameConfirmed: true, guiuanCampusAssignmentConfirmed: true, confirmationReference: 'r'.repeat(151)
+  });
+  assert.equal(activation.status, 400);
+});
+
+test('attendance scans refuse impossible dates and dates after today in Manila', async () => {
+  const fixture = createFixture([approvedAccount({
+    id: 'teacher-1', email: 'teacher@example.test', fullName: 'Test Teacher', role: 'TEACHER',
+    department: TEST_COLLEGES[0].name, staffId: '700001', passwordHash: teacherPasswordHash
+  })]);
+  const saved = [];
+  fixture.prisma.classSection = { findFirst: async () => ({ id: 'section-1' }) };
+  fixture.prisma.attendance.upsert = async ({ create }) => { saved.push(create.date.toISOString().slice(0, 10)); return { id: 'attendance-1' }; };
+  const agent = request.agent(appFor(fixture));
+  await agent.post('/api/auth/login').send({ email: 'teacher@example.test', password: 'TeacherPass123!' });
+  const scan = date => agent.post('/api/data/attendance/scan').send({ studentId: 'S1', sectionId: 'section-1', date, time: '08:00 AM' });
+  const today = manilaDate();
+  const tomorrow = manilaDate(new Date(Date.now() + 24 * 60 * 60 * 1000));
+  for (const date of [tomorrow, '2999-01-01', '2026-02-30', '2026-13-45']) assert.equal((await scan(date)).status, 400, date);
+  for (const date of [today, '2026-01-05']) assert.equal((await scan(date)).status, 200, date);
+  assert.deepEqual(saved, [today, '2026-01-05']);
+});
+
+test('Manila dates change at midnight Manila time', () => {
+  assert.equal(manilaDate(new Date('2026-12-28T15:59:59Z')), '2026-12-28');
+  assert.equal(manilaDate(new Date('2026-12-28T16:00:00Z')), '2026-12-29');
+});
+
+test('attendance report shares include Excused and always add up to 100', () => {
+  for (const counts of [{ present: 1, absent: 1, late: 1, excused: 0 }, { present: 3, absent: 1, late: 2, excused: 1 }, { present: 0, absent: 0, late: 0, excused: 5 }]) {
+    const shares = attendanceShares(counts);
+    assert.equal(shares.reduce((sum, share) => sum + share.percent, 0), 100);
+    assert.equal(shares.at(-1).label, 'Excused');
+  }
+  assert.deepEqual(attendanceShares({ present: 0, absent: 0, late: 0, excused: 0 }).map(share => share.percent), [0, 0, 0, 0]);
 });
 
 test('bulk activation handles many teachers, approves pending ones, and keeps audit targets short', async () => {

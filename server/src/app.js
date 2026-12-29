@@ -126,6 +126,15 @@ export function createApp({
         }
       });
     }
+    if (error?.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'The request could not be read.' } });
+    }
+    if (error?.type === 'entity.too.large') {
+      return res.status(413).json({ error: { code: 'REQUEST_TOO_LARGE', message: 'The submitted information is too large.' } });
+    }
+    if (error?.code === 'P2000') {
+      return res.status(400).json({ error: { code: 'VALUE_TOO_LONG', message: 'One of the submitted values is too long.' } });
+    }
     if (error?.code === 'P2002') {
       return res.status(409).json({ error: { code: 'CONFLICT', message: 'A record with that information already exists.' } });
     }
