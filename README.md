@@ -6,7 +6,7 @@ A Svelte + Vite frontend and Express/Prisma API for the E-Index Administration a
 
 - Administration: dashboard, teachers, students, approvals, audit log, and settings.
 - Teacher: dashboard, attendance, students, classes, reports, and settings.
-- Authentication and real portal records are loaded from the API and Supabase PostgreSQL database. An optional, browser-local demo mode supplies fictional sample records after a real administrator or teacher signs in; it does not seed the database or create demo credentials.
+- Authentication and real portal records are loaded from the API and Supabase PostgreSQL database. When there are no records, pages show an empty state and zero totals.
 
 ## Existing environment and database
 

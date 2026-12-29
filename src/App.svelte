@@ -142,13 +142,6 @@
   let colleges = [];
   let grades = [];
   let lastPath = '';
-  const studentPreviewRecords = [
-    { id: '2024-1001', name: 'Juan Dela Cruz', program: 'BS Computer Science', collegeName: 'College of Computer Studies', year: '4th Year', status: 'Active', section: 'Section A', className: 'BSCS 4A', rfid: '' },
-    { id: '2024-1002', name: 'Maria Santos', program: 'BS Information Technology', collegeName: 'College of Computer Studies', year: '3rd Year', status: 'Active', section: 'Section B', className: 'BSIT 3B', rfid: '' },
-    { id: '2024-1003', name: 'Ana Reyes', program: 'BS Nursing', collegeName: 'College of Nursing', year: '2nd Year', status: 'Active', section: 'Section A', className: 'BSN 2A', rfid: '' },
-    { id: '2024-1004', name: 'Mark Garcia', program: 'BS Business Administration', collegeName: 'College of Business Management', year: '1st Year', status: 'Inactive', section: 'Section A', className: 'BSBA 1A', rfid: '' },
-    { id: '2024-1005', name: 'Sofia Mendoza', program: 'BSEd English', collegeName: 'College of Education', year: '4th Year', status: 'Active', section: 'Section B', className: 'BSEd 4B', rfid: '' }
-  ].map(student => ({ ...student, demoRecord: true }));
 
   onMount(() => {
     const stopHistory = watchHistory();
@@ -218,13 +211,11 @@
   $: registrations = $appData.registrations;
   $: colleges = $appData.colleges;
   $: grades = $appData.grades;
-  $: studentPreviewMode = isAdmin && portalDataLoaded && !portalDataError && students.length === 0;
-  $: studentPageRecords = studentPreviewMode ? studentPreviewRecords : students;
-  $: studentCollegeOptions = [...new Set(studentPageRecords.map(student => student.collegeName || student.college || student.department).filter(Boolean))].sort();
-  $: studentProgramOptions = [...new Set(studentPageRecords.map(student => student.program).filter(Boolean))].sort();
-  $: studentYearOptions = [...new Set(studentPageRecords.map(student => student.year).filter(Boolean))].sort();
-  $: activeStudentCount = studentPageRecords.filter(student => String(student.status).toLowerCase() === 'active').length;
-  $: inactiveStudentCount = studentPageRecords.length - activeStudentCount;
+  $: studentCollegeOptions = [...new Set(students.map(student => student.collegeName || student.college || student.department).filter(Boolean))].sort();
+  $: studentProgramOptions = [...new Set(students.map(student => student.program).filter(Boolean))].sort();
+  $: studentYearOptions = [...new Set(students.map(student => student.year).filter(Boolean))].sort();
+  $: activeStudentCount = students.filter(student => String(student.status).toLowerCase() === 'active').length;
+  $: inactiveStudentCount = students.length - activeStudentCount;
   $: registrationCollegeOptions = [...new Map(registrations.map(item => {
     const label = item.collegeName || item.department || '';
     return [item.collegeId || `legacy:${label}`, { value: item.collegeId || `legacy:${label}`, label }];
@@ -243,7 +234,7 @@
   $: selectedPendingRegistrations = registrations.filter(registration => registration.status === 'Pending' && selectedRegistrationIds.includes(registration.id));
   $: allVisiblePendingRegistrationsSelected = visiblePendingRegistrations.length > 0
     && visiblePendingRegistrations.every(registration => selectedRegistrationIds.includes(registration.id));
-  $: filteredStudents = studentPageRecords.filter(s => `${s.name} ${s.id} ${s.program} ${s.collegeName || s.college || s.department || ''}`.toLowerCase().includes(searchText.toLowerCase())
+  $: filteredStudents = students.filter(s => `${s.name} ${s.id} ${s.program} ${s.collegeName || s.college || s.department || ''}`.toLowerCase().includes(searchText.toLowerCase())
     && (studentProgramFilter === 'All Programs' || s.program === studentProgramFilter)
     && (studentYearFilter === 'All Year Levels' || s.year === studentYearFilter)
     && (studentCollegeFilter === 'All Colleges' || (s.collegeName || s.college || s.department) === studentCollegeFilter)
@@ -717,7 +708,7 @@
   function handleStudentBulkAction(event) {
     const action = event.currentTarget.value;
     if (action === 'export' || action === 'export-selected') {
-      const selected = studentPageRecords.filter(student => selectedStudentIds.includes(student.id) && !student.demoRecord);
+      const selected = students.filter(student => selectedStudentIds.includes(student.id));
       exportRecords('students-selected.csv', selected);
     } else if (action === 'clear') {
       selectedStudentIds = [];
@@ -1434,14 +1425,10 @@
             </div>
           </header>
 
-          {#if studentPreviewMode}
-            <div class="students-preview-note" role="status"><Info size={15}/><span>Showing fictional preview records for layout testing. These records are not saved and will not be exported.</span></div>
-          {/if}
-
           <section class="students-stat-grid" aria-label="Student statistics">
             <article class="students-stat-card">
               <span class="students-stat-icon students-stat-icon-plum"><GraduationCap size={18}/></span>
-              <div><p>Total Students</p><strong>{studentPageRecords.length}</strong><span>Current records</span></div>
+              <div><p>Total Students</p><strong>{students.length}</strong><span>Current records</span></div>
             </article>
             <article class="students-stat-card">
               <span class="students-stat-icon students-stat-icon-green"><CheckCircle2 size={18}/></span>
@@ -1463,7 +1450,7 @@
                 <h2 id="student-records-title">Student Records</h2>
                 <p>Search, filter, and review student information.</p>
               </div>
-              <button class="students-button students-button-secondary students-export-button" type="button" onclick={() => exportRecords('students.csv', filteredStudents.filter(student => !student.demoRecord))}><Download size={15}/>Export CSV</button>
+              <button class="students-button students-button-secondary students-export-button" type="button" onclick={() => exportRecords('students.csv', filteredStudents)}><Download size={15}/>Export CSV</button>
             </div>
             <div class="students-filter-toolbar">
               <label class="students-search">
@@ -1535,7 +1522,7 @@
                             {#if openStudentMenuId === student.id}
                               <div class="students-more-menu">
                                 <button type="button" onclick={() => { openStudentMenuId = null; openStudentDetails(student); }}><Eye size={14}/>View details</button>
-                                <button type="button" onclick={() => { openStudentMenuId = null; exportRecords('student-record.csv', student.demoRecord ? [] : [student]); }}><Download size={14}/>Export record</button>
+                                <button type="button" onclick={() => { openStudentMenuId = null; exportRecords('student-record.csv', [student]); }}><Download size={14}/>Export record</button>
                               </div>
                             {/if}
                           </div>
@@ -1543,7 +1530,7 @@
                       </td>
                     </tr>
                   {:else}
-                    <tr><td colspan="8" class="students-empty-row"><span class="students-empty-icon"><GraduationCap size={22}/></span><strong>No student records found</strong><span>Try adjusting your search or filters.</span></td></tr>
+                    <tr><td colspan="8" class="students-empty-row"><div class="students-empty-content"><span class="students-empty-icon"><GraduationCap size={22}/></span>{#if students.length}<strong>No student records found</strong><span>Try adjusting your search or filters.</span>{:else if portalDataLoaded}<strong>No students yet</strong><span>There are no student records in the system.</span>{:else if portalDataError}<strong>Students could not be loaded</strong><span>{portalDataError}</span>{:else}<strong>Loading students...</strong><span>Please wait.</span>{/if}</div></td></tr>
                   {/each}
                 </tbody>
               </table>
